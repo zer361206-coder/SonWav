@@ -1,0 +1,629 @@
+from __future__ import annotations
+
+import logging
+import sqlite3
+import threading
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterator
+
+from sonwav.models import Album, Artist, Playlist, Track
+from sonwav.utils.time_utils import utc_now_iso
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class FolderEntry:
+    id: int
+    path: str
+    enabled: bool
+    created_at: str
+    updated_at: str
+
+
+class Database:
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self._lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
+
+    def connect(self) -> sqlite3.Connection:
+        with self._lock:
+            if self._conn is None:
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
+                conn = sqlite3.connect(
+                    str(self.db_path),
+                    check_same_thread=False,
+                    timeout=30.0,
+                )
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA foreign_keys = ON;")
+                conn.execute("PRAGMA journal_mode = WAL;")
+                self._conn = conn
+            return self._conn
+
+    def initialize(self) -> None:
+        schema_path = Path(__file__).with_name("schema.sql")
+        schema_sql = schema_path.read_text(encoding="utf-8")
+        with self._lock:
+            conn = self.connect()
+            conn.executescript(schema_sql)
+            conn.commit()
+            logger.info("SQLite database initialized at %s", self.db_path)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            conn = self.connect()
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                logger.exception("Database transaction rolled back")
+                raise
+
+    # ------------------------------------------------------------------
+    # Settings
+    # ------------------------------------------------------------------
+    def get_setting(self, key: str) -> str | None:
+        with self._lock:
+            row = self.connect().execute(
+                "SELECT value FROM settings WHERE key = ?",
+                (key,),
+            ).fetchone()
+            return str(row["value"]) if row else None
+
+    def get_all_settings(self) -> dict[str, str]:
+        with self._lock:
+            rows = self.connect().execute("SELECT key, value FROM settings").fetchall()
+            return {str(r["key"]): str(r["value"]) for r in rows}
+
+    def set_setting(self, key: str, value: str) -> None:
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, value, now),
+            )
+
+    # ------------------------------------------------------------------
+    # Whitelist / Blacklist Folders
+    # ------------------------------------------------------------------
+    def get_whitelisted_folders(self) -> list[FolderEntry]:
+        with self._lock:
+            rows = self.connect().execute(
+                "SELECT id, path, enabled, created_at, updated_at FROM whitelisted_folders ORDER BY path ASC"
+            ).fetchall()
+            return [
+                FolderEntry(
+                    id=int(r["id"]),
+                    path=str(r["path"]),
+                    enabled=bool(r["enabled"]),
+                    created_at=str(r["created_at"]),
+                    updated_at=str(r["updated_at"]),
+                )
+                for r in rows
+            ]
+
+    def add_whitelisted_folder(self, path: str) -> int:
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO whitelisted_folders (path, enabled, created_at, updated_at)
+                VALUES (?, 1, ?, ?)
+                """,
+                (path, now, now),
+            )
+            return int(cur.lastrowid)
+
+    def remove_whitelisted_folder(self, folder_id: int) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM whitelisted_folders WHERE id = ?", (folder_id,))
+
+    def get_blacklisted_folders(self) -> list[FolderEntry]:
+        with self._lock:
+            rows = self.connect().execute(
+                "SELECT id, path, enabled, created_at, updated_at FROM blacklisted_folders ORDER BY path ASC"
+            ).fetchall()
+            return [
+                FolderEntry(
+                    id=int(r["id"]),
+                    path=str(r["path"]),
+                    enabled=bool(r["enabled"]),
+                    created_at=str(r["created_at"]),
+                    updated_at=str(r["updated_at"]),
+                )
+                for r in rows
+            ]
+
+    def add_blacklisted_folder(self, path: str) -> int:
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO blacklisted_folders (path, enabled, created_at, updated_at)
+                VALUES (?, 1, ?, ?)
+                """,
+                (path, now, now),
+            )
+            return int(cur.lastrowid)
+
+    def remove_blacklisted_folder(self, folder_id: int) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM blacklisted_folders WHERE id = ?", (folder_id,))
+
+    def count_tracks_in_whitelist(self, whitelist_id: int) -> int:
+        with self._lock:
+            row = self.connect().execute(
+                """
+                SELECT COUNT(*) AS cnt FROM tracks
+                WHERE whitelisted_folder_id = ? AND missing = 0 AND excluded_reason IS NULL
+                """,
+                (whitelist_id,),
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def count_excluded_tracks_under_prefix(self, prefix_path: str) -> int:
+        prefix = prefix_path.rstrip("/") + "/%"
+        with self._lock:
+            row = self.connect().execute(
+                """
+                SELECT COUNT(*) AS cnt FROM tracks
+                WHERE (path = ? OR path LIKE ?) AND excluded_reason = 'blacklisted'
+                """,
+                (prefix_path, prefix),
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    # ------------------------------------------------------------------
+    # Artists & Albums
+    # ------------------------------------------------------------------
+    def get_or_create_artist(self, conn: sqlite3.Connection, name: str) -> int:
+        clean = name.strip() or "Unknown Artist"
+        row = conn.execute("SELECT id FROM artists WHERE name = ?", (clean,)).fetchone()
+        if row:
+            return int(row["id"])
+        cur = conn.execute(
+            "INSERT INTO artists (name, created_at) VALUES (?, ?)",
+            (clean, utc_now_iso()),
+        )
+        return int(cur.lastrowid)
+
+    def get_or_create_album(
+        self,
+        conn: sqlite3.Connection,
+        title: str,
+        artist_id: int | None,
+        year: str = "",
+        cover_path: str | None = None,
+    ) -> int:
+        clean = title.strip() or "Unknown Album"
+        row = conn.execute(
+            "SELECT id, cover_path FROM albums WHERE title = ? AND artist_id IS ?",
+            (clean, artist_id),
+        ).fetchone()
+        if row:
+            if cover_path and not row["cover_path"]:
+                conn.execute(
+                    "UPDATE albums SET cover_path = ? WHERE id = ?",
+                    (cover_path, int(row["id"])),
+                )
+            return int(row["id"])
+        cur = conn.execute(
+            """
+            INSERT INTO albums (title, artist_id, year, cover_path, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (clean, artist_id, year, cover_path, utc_now_iso()),
+        )
+        return int(cur.lastrowid)
+
+    def get_artists(self) -> list[Artist]:
+        with self._lock:
+            rows = self.connect().execute(
+                """
+                SELECT a.id, a.name,
+                       COUNT(DISTINCT t.id) AS track_count,
+                       COUNT(DISTINCT t.album_id) AS album_count
+                FROM artists a
+                JOIN tracks t ON t.artist_id = a.id
+                WHERE t.missing = 0 AND t.excluded_reason IS NULL
+                GROUP BY a.id
+                ORDER BY a.name COLLATE NOCASE ASC
+                """
+            ).fetchall()
+            return [
+                Artist(
+                    id=int(r["id"]),
+                    name=str(r["name"]),
+                    track_count=int(r["track_count"]),
+                    album_count=int(r["album_count"]),
+                )
+                for r in rows
+            ]
+
+    def get_albums(self) -> list[Album]:
+        with self._lock:
+            rows = self.connect().execute(
+                """
+                SELECT al.id, al.title, al.artist_id,
+                       COALESCE(ar.name, 'Unknown Artist') AS artist_name,
+                       al.year, al.cover_path,
+                       COUNT(t.id) AS track_count
+                FROM albums al
+                LEFT JOIN artists ar ON ar.id = al.artist_id
+                JOIN tracks t ON t.album_id = al.id
+                WHERE t.missing = 0 AND t.excluded_reason IS NULL
+                GROUP BY al.id
+                ORDER BY al.title COLLATE NOCASE ASC
+                """
+            ).fetchall()
+            return [
+                Album(
+                    id=int(r["id"]),
+                    title=str(r["title"]),
+                    artist_id=int(r["artist_id"]) if r["artist_id"] is not None else None,
+                    artist_name=str(r["artist_name"]),
+                    year=str(r["year"] or ""),
+                    cover_path=str(r["cover_path"]) if r["cover_path"] else None,
+                    track_count=int(r["track_count"]),
+                )
+                for r in rows
+            ]
+
+    # ------------------------------------------------------------------
+    # Tracks
+    # ------------------------------------------------------------------
+    def _row_to_track(self, r: sqlite3.Row) -> Track:
+        return Track(
+            id=int(r["id"]),
+            path=str(r["path"]),
+            file_name=str(r["file_name"]),
+            title=str(r["title"]),
+            artist_id=int(r["artist_id"]) if r["artist_id"] is not None else None,
+            artist_name=str(r["artist_name"] or "Unknown Artist"),
+            album_id=int(r["album_id"]) if r["album_id"] is not None else None,
+            album_title=str(r["album_title"] or "Unknown Album"),
+            album_artist=str(r["album_artist"] or ""),
+            genre=str(r["genre"] or ""),
+            year=str(r["year"] or ""),
+            track_number=int(r["track_number"]) if r["track_number"] is not None else None,
+            duration=float(r["duration"] or 0.0),
+            format=str(r["format"] or ""),
+            bitrate=int(r["bitrate"] or 0),
+            sample_rate=int(r["sample_rate"] or 0),
+            file_size=int(r["file_size"] or 0),
+            modified_at=float(r["modified_at"] or 0.0),
+            cover_path=str(r["cover_path"]) if r["cover_path"] else None,
+            created_at=str(r["created_at"]),
+            updated_at=str(r["updated_at"]),
+            missing=bool(r["missing"]),
+            whitelisted_folder_id=(
+                int(r["whitelisted_folder_id"]) if r["whitelisted_folder_id"] is not None else None
+            ),
+            excluded_reason=str(r["excluded_reason"]) if r["excluded_reason"] else None,
+        )
+
+    def get_tracks(
+        self,
+        search: str = "",
+        artist_id: int | None = None,
+        album_id: int | None = None,
+        sort_by: str = "title",
+        include_missing: bool = False,
+    ) -> list[Track]:
+        sort_map = {
+            "title": "t.title COLLATE NOCASE ASC",
+            "artist": "artist_name COLLATE NOCASE ASC, album_title COLLATE NOCASE ASC, t.track_number ASC",
+            "album": "album_title COLLATE NOCASE ASC, t.track_number ASC, t.title COLLATE NOCASE ASC",
+            "duration": "t.duration DESC",
+            "date_added": "t.created_at DESC",
+        }
+        order_clause = sort_map.get(sort_by, sort_map["title"])
+
+        conditions = ["t.excluded_reason IS NULL"]
+        params: list[object] = []
+
+        if not include_missing:
+            conditions.append("t.missing = 0")
+        if artist_id is not None:
+            conditions.append("t.artist_id = ?")
+            params.append(artist_id)
+        if album_id is not None:
+            conditions.append("t.album_id = ?")
+            params.append(album_id)
+        if search.strip():
+            like = f"%{search.strip()}%"
+            conditions.append(
+                "(t.title LIKE ? OR COALESCE(ar.name, '') LIKE ? OR COALESCE(al.title, '') LIKE ?)"
+            )
+            params.extend([like, like, like])
+
+        where_sql = " AND ".join(conditions)
+        sql = f"""
+            SELECT t.*,
+                   COALESCE(ar.name, 'Unknown Artist') AS artist_name,
+                   COALESCE(al.title, 'Unknown Album') AS album_title
+            FROM tracks t
+            LEFT JOIN artists ar ON ar.id = t.artist_id
+            LEFT JOIN albums al ON al.id = t.album_id
+            WHERE {where_sql}
+            ORDER BY {order_clause}
+        """
+        with self._lock:
+            rows = self.connect().execute(sql, params).fetchall()
+            return [self._row_to_track(r) for r in rows]
+
+    def get_track_by_id(self, track_id: int) -> Track | None:
+        with self._lock:
+            row = self.connect().execute(
+                """
+                SELECT t.*,
+                       COALESCE(ar.name, 'Unknown Artist') AS artist_name,
+                       COALESCE(al.title, 'Unknown Album') AS album_title
+                FROM tracks t
+                LEFT JOIN artists ar ON ar.id = t.artist_id
+                LEFT JOIN albums al ON al.id = t.album_id
+                WHERE t.id = ?
+                """,
+                (track_id,),
+            ).fetchone()
+            return self._row_to_track(row) if row else None
+
+    def get_all_track_index_for_scan(self) -> dict[str, tuple[int, float, bool, str | None, int | None]]:
+        with self._lock:
+            rows = self.connect().execute(
+                "SELECT id, path, modified_at, missing, excluded_reason, whitelisted_folder_id FROM tracks"
+            ).fetchall()
+            return {
+                str(r["path"]): (
+                    int(r["id"]),
+                    float(r["modified_at"]),
+                    bool(r["missing"]),
+                    str(r["excluded_reason"]) if r["excluded_reason"] else None,
+                    int(r["whitelisted_folder_id"]) if r["whitelisted_folder_id"] is not None else None,
+                )
+                for r in rows
+            }
+
+    def mark_tracks_missing(self, track_ids: list[int]) -> None:
+        if not track_ids:
+            return
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            conn.executemany(
+                "UPDATE tracks SET missing = 1, excluded_reason = 'missing', updated_at = ? WHERE id = ?",
+                [(now, tid) for tid in track_ids],
+            )
+
+    def delete_tracks_by_ids(self, track_ids: list[int]) -> None:
+        if not track_ids:
+            return
+        with self.transaction() as conn:
+            conn.executemany("DELETE FROM tracks WHERE id = ?", [(tid,) for tid in track_ids])
+
+    def exclude_tracks_under_prefix(self, prefix_path: str, reason: str = "blacklisted") -> int:
+        prefix = prefix_path.rstrip("/") + "/%"
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE tracks
+                SET excluded_reason = ?, updated_at = ?
+                WHERE (path = ? OR path LIKE ?) AND (excluded_reason IS NULL OR excluded_reason != ?)
+                """,
+                (reason, now, prefix_path, prefix, reason),
+            )
+            return int(cur.rowcount)
+
+    def delete_tracks_for_whitelist(self, whitelist_id: int, folder_path: str) -> int:
+        prefix = folder_path.rstrip("/") + "/%"
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM tracks WHERE whitelisted_folder_id = ? OR path = ? OR path LIKE ?",
+                (whitelist_id, folder_path, prefix),
+            )
+            return int(cur.rowcount)
+
+    def get_used_cover_paths(self) -> set[str]:
+        with self._lock:
+            rows = self.connect().execute(
+                "SELECT DISTINCT cover_path FROM tracks WHERE cover_path IS NOT NULL"
+            ).fetchall()
+            return {str(r["cover_path"]) for r in rows if r["cover_path"]}
+
+    # ------------------------------------------------------------------
+    # Playlists
+    # ------------------------------------------------------------------
+    def get_playlists(self) -> list[Playlist]:
+        with self._lock:
+            rows = self.connect().execute(
+                """
+                SELECT p.id, p.name, p.created_at, p.updated_at,
+                       COUNT(pt.id) AS track_count
+                FROM playlists p
+                LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+                GROUP BY p.id
+                ORDER BY p.name COLLATE NOCASE ASC
+                """
+            ).fetchall()
+            return [
+                Playlist(
+                    id=int(r["id"]),
+                    name=str(r["name"]),
+                    created_at=str(r["created_at"]),
+                    updated_at=str(r["updated_at"]),
+                    track_count=int(r["track_count"]),
+                )
+                for r in rows
+            ]
+
+    def create_playlist(self, name: str) -> int:
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "INSERT INTO playlists (name, created_at, updated_at) VALUES (?, ?, ?)",
+                (name.strip(), now, now),
+            )
+            return int(cur.lastrowid)
+
+    def rename_playlist(self, playlist_id: int, new_name: str) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE playlists SET name = ?, updated_at = ? WHERE id = ?",
+                (new_name.strip(), utc_now_iso(), playlist_id),
+            )
+
+    def delete_playlist(self, playlist_id: int) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM playlists WHERE id = ?", (playlist_id,))
+
+    def get_playlist_tracks(self, playlist_id: int) -> list[Track]:
+        with self._lock:
+            rows = self.connect().execute(
+                """
+                SELECT t.*,
+                       COALESCE(ar.name, 'Unknown Artist') AS artist_name,
+                       COALESCE(al.title, 'Unknown Album') AS album_title
+                FROM playlist_tracks pt
+                JOIN tracks t ON t.id = pt.track_id
+                LEFT JOIN artists ar ON ar.id = t.artist_id
+                LEFT JOIN albums al ON al.id = t.album_id
+                WHERE pt.playlist_id = ? AND t.missing = 0 AND t.excluded_reason IS NULL
+                ORDER BY pt.position ASC
+                """,
+                (playlist_id,),
+            ).fetchall()
+            return [self._row_to_track(r) for r in rows]
+
+    def add_track_to_playlist(self, playlist_id: int, track_id: int) -> None:
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM playlist_tracks WHERE playlist_id = ?",
+                (playlist_id,),
+            ).fetchone()
+            next_pos = int(row["next_pos"]) if row else 0
+            conn.execute(
+                """
+                INSERT INTO playlist_tracks (playlist_id, track_id, position, added_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (playlist_id, track_id, next_pos, utc_now_iso()),
+            )
+            conn.execute(
+                "UPDATE playlists SET updated_at = ? WHERE id = ?",
+                (utc_now_iso(), playlist_id),
+            )
+
+    def remove_track_from_playlist(self, playlist_id: int, position: int) -> None:
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT id FROM playlist_tracks WHERE playlist_id = ? ORDER BY position ASC",
+                (playlist_id,),
+            ).fetchall()
+            if 0 <= position < len(rows):
+                target_id = int(rows[position]["id"])
+                conn.execute("DELETE FROM playlist_tracks WHERE id = ?", (target_id,))
+                remaining = conn.execute(
+                    "SELECT id FROM playlist_tracks WHERE playlist_id = ? ORDER BY position ASC",
+                    (playlist_id,),
+                ).fetchall()
+                for idx, rem in enumerate(remaining):
+                    conn.execute(
+                        "UPDATE playlist_tracks SET position = ? WHERE id = ?",
+                        (idx, int(rem["id"])),
+                    )
+
+    # ------------------------------------------------------------------
+    # Queue
+    # ------------------------------------------------------------------
+    def get_queue_tracks(self) -> list[Track]:
+        with self._lock:
+            rows = self.connect().execute(
+                """
+                SELECT t.*,
+                       COALESCE(ar.name, 'Unknown Artist') AS artist_name,
+                       COALESCE(al.title, 'Unknown Album') AS album_title
+                FROM queue q
+                JOIN tracks t ON t.id = q.track_id
+                LEFT JOIN artists ar ON ar.id = t.artist_id
+                LEFT JOIN albums al ON al.id = t.album_id
+                WHERE t.missing = 0 AND t.excluded_reason IS NULL
+                ORDER BY q.position ASC
+                """
+            ).fetchall()
+            return [self._row_to_track(r) for r in rows]
+
+    def replace_queue(self, track_ids: list[int]) -> None:
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM queue")
+            conn.executemany(
+                "INSERT INTO queue (track_id, position, added_at) VALUES (?, ?, ?)",
+                [(tid, idx, now) for idx, tid in enumerate(track_ids)],
+            )
+
+    def add_to_queue(self, track_id: int) -> None:
+        with self.transaction() as conn:
+            row = conn.execute("SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM queue").fetchone()
+            next_pos = int(row["next_pos"]) if row else 0
+            conn.execute(
+                "INSERT INTO queue (track_id, position, added_at) VALUES (?, ?, ?)",
+                (track_id, next_pos, utc_now_iso()),
+            )
+
+    def clear_queue(self) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM queue")
+
+    # ------------------------------------------------------------------
+    # Scan state & Reset
+    # ------------------------------------------------------------------
+    def update_scan_state(
+        self,
+        status: str,
+        tracks_found: int,
+        skipped_blacklisted: int,
+        errors_count: int,
+        message: str,
+    ) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO scan_state (id, last_scan_at, status, tracks_found, skipped_blacklisted, errors_count, message)
+                VALUES (1, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    last_scan_at = excluded.last_scan_at,
+                    status = excluded.status,
+                    tracks_found = excluded.tracks_found,
+                    skipped_blacklisted = excluded.skipped_blacklisted,
+                    errors_count = excluded.errors_count,
+                    message = excluded.message
+                """,
+                (utc_now_iso(), status, tracks_found, skipped_blacklisted, errors_count, message),
+            )
+
+    def reset_library_data(self) -> None:
+        """Clear scanned tracks, albums, artists, playlists, queue, and scan state."""
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM queue")
+            conn.execute("DELETE FROM playlist_tracks")
+            conn.execute("DELETE FROM playlists")
+            conn.execute("DELETE FROM tracks")
+            conn.execute("DELETE FROM albums")
+            conn.execute("DELETE FROM artists")
+            conn.execute("DELETE FROM scan_state")

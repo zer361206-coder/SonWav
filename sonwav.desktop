@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SonWav
+Comment=Offline Linux Music Player
+Exec=sonwav
+Icon=audio-x-generic
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=main.py

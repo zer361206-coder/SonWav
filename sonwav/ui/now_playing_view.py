@@ -1,0 +1,500 @@
+from __future__ import annotations
+
+import bisect
+from pathlib import Path
+from typing import Callable
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gtk
+
+from sonwav.models import Track
+from sonwav.services.lyrics_service import Lyrics, LyricsService
+from sonwav.services.playback_service import PlaybackState
+from sonwav.services.queue_service import RepeatMode
+from sonwav.ui.animations import restart_animation
+from sonwav.ui.widgets import CoverArt, CrossfadeIcon
+from sonwav.utils.time_utils import format_duration
+
+_PLAY_ICON = "media-playback-start-symbolic"
+_PAUSE_ICON = "media-playback-pause-symbolic"
+
+
+class NowPlayingView(Gtk.Box):
+    """Immersive now-playing screen: large artwork, lyrics, transport.
+
+    The view is an overlay child of the main window. It is only built once and
+    shows whatever the mini bar is showing, so opening full screen never
+    restarts playback or rebuilds a page.
+    """
+
+    def __init__(
+        self,
+        lyrics_service: LyricsService,
+        on_prev: Callable[[], None],
+        on_play_pause: Callable[[], None],
+        on_next: Callable[[], None],
+        on_seek: Callable[[float], None],
+        on_volume: Callable[[float], None],
+        on_mute_toggle: Callable[[bool], None],
+        on_shuffle_toggle: Callable[[bool], None],
+        on_repeat_cycle: Callable[[], None],
+        on_close: Callable[[], None],
+    ) -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.add_css_class("npv")
+
+        self._lyrics_service = lyrics_service
+        self._on_seek = on_seek
+        self._on_volume = on_volume
+        self._track: Track | None = None
+        self._lyrics = None
+        self._synced_times: list[float] = []
+        self._line_labels: list[Gtk.Label] = []
+        self._active_line = -1
+        self._last_position = 0.0
+        self._scroll_source: int | None = None
+        self._pending_line = -1
+        self._updating_seek = False
+        self._updating_volume = False
+        self._state = PlaybackState.STOPPED
+        self._compact = False
+
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        header.add_css_class("npv-header")
+        eyebrow = Gtk.Label(label="NOW PLAYING", xalign=0.0)
+        eyebrow.add_css_class("npv-eyebrow")
+        header.append(eyebrow)
+
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        header.append(spacer)
+
+        self.close_btn = Gtk.Button.new_from_icon_name("view-restore-symbolic")
+        self.close_btn.set_tooltip_text("Exit full screen (Esc)")
+        self.close_btn.add_css_class("npv-close")
+        self.close_btn.connect("clicked", lambda _b: on_close())
+        header.append(self.close_btn)
+        self.append(header)
+
+        clamp = Adw.Clamp(maximum_size=1060, tightening_threshold=760)
+        clamp.set_vexpand(True)
+        self.append(clamp)
+
+        # A fixed split instead of Gtk.Paned: the rule between artwork and
+        # lyrics is part of the layout, so it stays put and cannot be dragged
+        # into an accidental layout.
+        self.body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self.body.add_css_class("npv-body")
+        self.body.set_vexpand(True)
+        clamp.set_child(self.body)
+
+        art = self._build_artwork()
+        art.set_hexpand(False)
+        art.set_size_request(360, -1)
+        self.art = art
+        self.body.append(art)
+
+        self.divider = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
+        self.divider.add_css_class("npv-divider")
+        self.divider.set_vexpand(True)
+        self.body.append(self.divider)
+        self.body.append(self._build_lyrics())
+        self.append(self._build_controls(
+            on_prev,
+            on_play_pause,
+            on_next,
+            on_repeat_cycle,
+            on_volume,
+            on_mute_toggle,
+            on_shuffle_toggle,
+        ))
+
+    # ------------------------------------------------------------------
+    # Construction
+    # ------------------------------------------------------------------
+    def _build_artwork(self) -> Gtk.Widget:
+        art = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        art.add_css_class("npv-art")
+        art.set_valign(Gtk.Align.CENTER)
+        art.set_halign(Gtk.Align.CENTER)
+
+        self.cover = CoverArt(300, css_class="npv-cover")
+        art.append(self.cover)
+
+        # All three metadata labels fill the same width and centre their text,
+        # so the artist and album sit under the title instead of hugging the
+        # left edge when their text is shorter than the title.
+        self.title_label = Gtk.Label(label="Not Playing", xalign=0.5)
+        self.title_label.set_hexpand(True)
+        self.title_label.set_ellipsize(3)
+        self.title_label.set_wrap(True)
+        self.title_label.set_justify(Gtk.Justification.CENTER)
+        self.title_label.set_max_width_chars(30)
+        self.title_label.add_css_class("npv-title")
+        art.append(self.title_label)
+
+        self.artist_label = Gtk.Label(label="Select a track", xalign=0.5)
+        self.artist_label.set_hexpand(True)
+        self.artist_label.set_ellipsize(3)
+        self.artist_label.set_justify(Gtk.Justification.CENTER)
+        self.artist_label.set_max_width_chars(34)
+        self.artist_label.add_css_class("npv-artist")
+        art.append(self.artist_label)
+
+        self.album_label = Gtk.Label(label="", xalign=0.5)
+        self.album_label.set_hexpand(True)
+        self.album_label.set_ellipsize(3)
+        self.album_label.set_justify(Gtk.Justification.CENTER)
+        self.album_label.set_max_width_chars(34)
+        self.album_label.add_css_class("npv-album")
+        art.append(self.album_label)
+        return art
+
+    def _build_lyrics(self) -> Gtk.Widget:
+        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        column.add_css_class("npv-lyrics")
+        column.set_hexpand(True)
+        column.set_vexpand(True)
+
+        heading = Gtk.Label(label="Lyrics", xalign=0.5)
+        heading.add_css_class("npv-section")
+        column.append(heading)
+
+        self.lyrics_scroller = Gtk.ScrolledWindow()
+        self.lyrics_scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.lyrics_scroller.set_vexpand(True)
+        self.lyrics_scroller.set_hexpand(True)
+        self.lyrics_scroller.set_has_frame(False)
+        self.lyrics_scroller.add_css_class("npv-lyrics-scroll")
+
+        self.lyrics_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.lyrics_box.add_css_class("npv-lyrics-box")
+        self.lyrics_scroller.set_child(self.lyrics_box)
+        column.append(self.lyrics_scroller)
+
+        # A single, reusable panel shows the current line's romaji and
+        # translation. Reusing the labels keeps line changes allocation-free.
+        self.aux_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.aux_panel.add_css_class("npv-aux")
+        self.aux_panel.set_visible(False)
+
+        self.aux_romaji = Gtk.Label(label="", xalign=0.5, wrap=True)
+        self.aux_romaji.set_justify(Gtk.Justification.CENTER)
+        self.aux_romaji.set_max_width_chars(72)
+        self.aux_romaji.add_css_class("npv-aux-romaji")
+
+        self.aux_translation = Gtk.Label(label="", xalign=0.5, wrap=True)
+        self.aux_translation.set_justify(Gtk.Justification.CENTER)
+        self.aux_translation.set_max_width_chars(72)
+        self.aux_translation.add_css_class("npv-aux-translation")
+
+        self.aux_panel.append(self.aux_romaji)
+        self.aux_panel.append(self.aux_translation)
+        column.append(self.aux_panel)
+        return column
+
+    def _build_controls(
+        self,
+        on_prev: Callable[[], None],
+        on_play_pause: Callable[[], None],
+        on_next: Callable[[], None],
+        on_repeat_cycle: Callable[[], None],
+        on_volume: Callable[[float], None],
+        on_mute_toggle: Callable[[bool], None],
+        on_shuffle_toggle: Callable[[bool], None],
+    ) -> Gtk.Widget:
+        area = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        area.add_css_class("npv-controls")
+        area.set_halign(Gtk.Align.CENTER)
+        area.set_size_request(560, -1)
+        self.control_area = area
+
+        seek_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.pos_label = Gtk.Label(label="0:00")
+        self.pos_label.add_css_class("numeric")
+        self.pos_label.add_css_class("npv-time")
+
+        self.seek_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 100.0, 1.0)
+        self.seek_scale.set_draw_value(False)
+        self.seek_scale.set_hexpand(True)
+        self.seek_scale.add_css_class("npv-seek")
+        self.seek_scale.connect("value-changed", self._on_seek_changed)
+
+        self.dur_label = Gtk.Label(label="0:00")
+        self.dur_label.add_css_class("numeric")
+        self.dur_label.add_css_class("npv-time")
+
+        seek_row.append(self.pos_label)
+        seek_row.append(self.seek_scale)
+        seek_row.append(self.dur_label)
+        area.append(seek_row)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row.add_css_class("npv-transport")
+        row.set_halign(Gtk.Align.CENTER)
+
+        self.shuffle_btn = Gtk.ToggleButton()
+        self.shuffle_btn.set_icon_name("media-playlist-shuffle-symbolic")
+        self.shuffle_btn.set_tooltip_text("Shuffle")
+        self.shuffle_btn.add_css_class("npv-transport-btn")
+        self.shuffle_btn.connect("toggled", lambda b: on_shuffle_toggle(b.get_active()))
+        row.append(self.shuffle_btn)
+
+        prev_btn = Gtk.Button.new_from_icon_name("media-skip-backward-symbolic")
+        prev_btn.set_tooltip_text("Previous (Ctrl+Left)")
+        prev_btn.add_css_class("npv-transport-btn")
+        prev_btn.connect("clicked", lambda _b: on_prev())
+        row.append(prev_btn)
+
+        self.play_icon = CrossfadeIcon(_PLAY_ICON, pixel_size=22)
+        self.play_btn = Gtk.Button()
+        self.play_btn.set_child(self.play_icon)
+        self.play_btn.set_tooltip_text("Play / Pause (Space)")
+        self.play_btn.add_css_class("suggested-action")
+        self.play_btn.add_css_class("npv-play")
+        self.play_btn.connect("clicked", lambda _b: on_play_pause())
+        row.append(self.play_btn)
+
+        next_btn = Gtk.Button.new_from_icon_name("media-skip-forward-symbolic")
+        next_btn.set_tooltip_text("Next (Ctrl+Right)")
+        next_btn.add_css_class("npv-transport-btn")
+        next_btn.connect("clicked", lambda _b: on_next())
+        row.append(next_btn)
+
+        self.repeat_icon = CrossfadeIcon("media-playlist-repeat-symbolic")
+        self.repeat_btn = Gtk.Button()
+        self.repeat_btn.set_child(self.repeat_icon)
+        self.repeat_btn.set_tooltip_text("Repeat: Off")
+        self.repeat_btn.add_css_class("npv-transport-btn")
+        self.repeat_btn.connect("clicked", lambda _b: on_repeat_cycle())
+        row.append(self.repeat_btn)
+
+        row.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+
+        self.volume_icon = CrossfadeIcon("audio-volume-high-symbolic")
+        self.mute_btn = Gtk.ToggleButton()
+        self.mute_btn.set_child(self.volume_icon)
+        self.mute_btn.set_tooltip_text("Mute")
+        self.mute_btn.add_css_class("npv-transport-btn")
+        self.mute_btn.connect("toggled", lambda b: on_mute_toggle(b.get_active()))
+        row.append(self.mute_btn)
+
+        self.volume_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 1.0, 0.02)
+        self.volume_scale.set_draw_value(False)
+        self.volume_scale.set_size_request(96, -1)
+        self.volume_scale.set_valign(Gtk.Align.CENTER)
+        self.volume_scale.add_css_class("npv-volume")
+        self.volume_scale.connect("value-changed", self._on_volume_changed)
+        row.append(self.volume_scale)
+
+        area.append(row)
+        return area
+
+    # ------------------------------------------------------------------
+    # Callbacks
+    # ------------------------------------------------------------------
+    def _on_seek_changed(self, scale: Gtk.Scale) -> None:
+        if not self._updating_seek:
+            self._last_position = scale.get_value()
+            if self._lyrics is not None:
+                self._set_active_line(self._line_for_time(self._last_position))
+            self._on_seek(self._last_position)
+
+    def _on_volume_changed(self, scale: Gtk.Scale) -> None:
+        if not self._updating_volume:
+            self._on_volume(scale.get_value())
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+    def set_track(self, track: Track | None) -> None:
+        self._track = track
+        if track is None:
+            self.title_label.set_text("Not Playing")
+            self.artist_label.set_text("Select a track")
+            self.album_label.set_text("")
+            self.cover.set_icon("audio-x-generic-symbolic")
+            self._render_lyrics(None)
+            return
+
+        self.title_label.set_text(track.title)
+        self.artist_label.set_text(track.artist_name)
+        self.album_label.set_text(track.album_title)
+        if track.cover_path and Path(track.cover_path).exists():
+            self.cover.set_from_file(track.cover_path)
+        else:
+            self.cover.set_icon("audio-x-generic-symbolic")
+        self._render_lyrics(self._lyrics_service.get(track))
+
+    def set_state(self, state: PlaybackState) -> None:
+        self._state = state
+        self.play_icon.set_icon(_PAUSE_ICON if state == PlaybackState.PLAYING else _PLAY_ICON)
+
+    def set_position(self, position: float, duration: float) -> None:
+        if not self.get_visible():
+            return
+        self._updating_seek = True
+        try:
+            upper = max(duration, 1.0)
+            self.seek_scale.set_range(0.0, upper)
+            self.seek_scale.set_value(min(position, upper))
+            self.pos_label.set_text(format_duration(position))
+            self.dur_label.set_text(format_duration(duration))
+        finally:
+            self._updating_seek = False
+        self._last_position = position
+        index = self._line_for_time(position)
+        if index != self._active_line:
+            self._set_active_line(index)
+
+    def set_volume_display(self, volume: float, muted: bool) -> None:
+        self._updating_volume = True
+        try:
+            self.volume_scale.set_value(volume)
+            self.mute_btn.set_active(muted)
+            if muted or volume == 0.0:
+                icon = "audio-volume-muted-symbolic"
+            elif volume < 0.4:
+                icon = "audio-volume-low-symbolic"
+            else:
+                icon = "audio-volume-high-symbolic"
+            self.volume_icon.set_icon(icon)
+        finally:
+            self._updating_volume = False
+
+    def set_repeat_mode(self, mode: RepeatMode) -> None:
+        self.repeat_btn.remove_css_class("accent")
+        if mode == RepeatMode.OFF:
+            self.repeat_icon.set_icon("media-playlist-repeat-symbolic")
+            self.repeat_btn.set_tooltip_text("Repeat: Off")
+        elif mode == RepeatMode.ALL:
+            self.repeat_icon.set_icon("media-playlist-repeat-symbolic")
+            self.repeat_btn.set_tooltip_text("Repeat: All")
+            self.repeat_btn.add_css_class("accent")
+        else:
+            self.repeat_icon.set_icon("media-playlist-repeat-song-symbolic")
+            self.repeat_btn.set_tooltip_text("Repeat: One")
+            self.repeat_btn.add_css_class("accent")
+
+    def set_shuffle(self, enabled: bool) -> None:
+        if self.shuffle_btn.get_active() != enabled:
+            self.shuffle_btn.set_active(enabled)
+
+    def set_compact_height(self, compact: bool) -> None:
+        """Drop the large artwork on short windows so lyrics and controls fit."""
+        if compact == self._compact:
+            return
+        self._compact = compact
+        # Without the artwork the rule has nothing to divide, so it goes away
+        # and the lyrics use the full width.
+        self.art.set_visible(not compact)
+        self.divider.set_visible(not compact)
+
+    # ------------------------------------------------------------------
+    # Lyrics rendering
+    # ------------------------------------------------------------------
+    def _render_lyrics(self, lyrics: Lyrics | None) -> None:
+        while child := self.lyrics_box.get_first_child():
+            self.lyrics_box.remove(child)
+        self._lyrics = lyrics
+        self._line_labels = []
+        self._synced_times = []
+        self._active_line = -1
+        self._last_position = 0.0
+        self.aux_panel.set_visible(False)
+        self.aux_romaji.set_text("")
+        self.aux_translation.set_text("")
+
+        if lyrics is None or lyrics.is_empty:
+            empty = Gtk.Label(
+                label="No lyrics for this track.",
+                xalign=0.5,
+                wrap=True,
+            )
+            empty.set_justify(Gtk.Justification.CENTER)
+            empty.add_css_class("npv-lyrics-empty")
+            self.lyrics_box.append(empty)
+            hint = Gtk.Label(
+                label="Add a matching .lrc file next to the audio file, or embed lyrics in the track's tags.",
+                xalign=0.5,
+                wrap=True,
+            )
+            hint.set_justify(Gtk.Justification.CENTER)
+            hint.add_css_class("npv-lyrics-hint")
+            self.lyrics_box.append(hint)
+            return
+
+        for line in lyrics.lines:
+            label = Gtk.Label(label=line.text, xalign=0.5)
+            label.set_wrap(True)
+            label.set_justify(Gtk.Justification.CENTER)
+            label.add_css_class("npv-line")
+            if not lyrics.synced:
+                label.add_css_class("npv-line-plain")
+            self.lyrics_box.append(label)
+            if lyrics.synced:
+                self._line_labels.append(label)
+                self._synced_times.append(line.time or 0.0)
+
+        if lyrics.synced:
+            self._set_active_line(self._line_for_time(0.0))
+
+    def _line_for_time(self, position: float) -> int:
+        if not self._synced_times:
+            return -1
+        index = bisect.bisect_right(self._synced_times, position + 0.12) - 1
+        return max(0, index)
+
+    def _set_active_line(self, index: int) -> None:
+        if index == self._active_line:
+            return
+        if 0 <= self._active_line < len(self._line_labels):
+            self._line_labels[self._active_line].remove_css_class("active")
+        self._active_line = index
+        if 0 <= index < len(self._line_labels):
+            # The whole line is the sync unit: the active line is emphasised
+            # once, instead of bolding individual words from enhanced LRC.
+            self._line_labels[index].add_css_class("active")
+            self._update_aux(index)
+            self._queue_scroll(index)
+        else:
+            self.aux_panel.set_visible(False)
+
+    def _update_aux(self, index: int) -> None:
+        """Swap in the current line's romaji / translation, if available."""
+        if self._lyrics is None or not 0 <= index < len(self._lyrics.lines):
+            self.aux_panel.set_visible(False)
+            return
+        line = self._lyrics.lines[index]
+        romaji = (line.romaji or "").strip()
+        translation = (line.translation or "").strip()
+        if not romaji and not translation:
+            self.aux_panel.set_visible(False)
+            return
+
+        self.aux_romaji.set_text(romaji)
+        self.aux_romaji.set_visible(bool(romaji))
+        self.aux_translation.set_text(translation)
+        self.aux_translation.set_visible(bool(translation))
+        self.aux_panel.set_visible(True)
+        restart_animation(self.aux_panel, "aux-swap", delay_ms=0, remove_after_ms=280)
+
+    def _queue_scroll(self, index: int) -> None:
+        self._pending_line = index
+        if self._scroll_source is None:
+            self._scroll_source = GLib.idle_add(self._scroll_to_active)
+
+    def _scroll_to_active(self) -> bool:
+        self._scroll_source = None
+        index = self._pending_line
+        if 0 <= index < len(self._line_labels) and self.lyrics_scroller.get_mapped():
+            label = self._line_labels[index]
+            allocation = label.get_allocation()
+            adjustment = self.lyrics_scroller.get_vadjustment()
+            target = allocation.y + allocation.height / 2 - adjustment.get_page_size() / 2
+            upper = max(0.0, adjustment.get_upper() - adjustment.get_page_size())
+            adjustment.set_value(max(0.0, min(target, upper)))
+        return GLib.SOURCE_REMOVE

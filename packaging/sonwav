@@ -1,0 +1,3 @@
+#!/bin/sh
+# Launcher installed as /usr/bin/sonwav by the .deb package.
+exec /usr/bin/python3 /usr/share/sonwav/main.py "$@"
