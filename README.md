@@ -9,7 +9,7 @@ SonWav adalah music player offline untuk Linux Debian/Ubuntu menggunakan Python 
 
 ## Paket .deb
 ```bash
-./packaging/build_deb.sh      # menghasilkan sonwav_0.1.0-1_all.deb
+./packaging/build_deb.sh
 sudo apt install ./sonwav_0.1.0-1_all.deb
 ```
 Package memakai Python sistem dan paket GTK/GStreamer dari distro; tidak perlu `.venv`.
