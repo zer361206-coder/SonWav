@@ -5,8 +5,7 @@ set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="$(sed -n 's/^__version__ = "\([^"]*\)"/\1/p' "$PROJECT_DIR/sonwav/__init__.py")"
-REVISION="1"
-DEB_NAME="sonwav_${VERSION}-${REVISION}_all.deb"
+DEB_NAME="sonwav_${VERSION}.deb"
 DEB_PATH="$PROJECT_DIR/$DEB_NAME"
 
 BUILD_DIR="$(mktemp -d /tmp/sonwav-deb.XXXXXX)"
@@ -21,7 +20,7 @@ mkdir -p "$ROOT/DEBIAN" \
 
 cat > "$ROOT/DEBIAN/control" <<EOF
 Package: sonwav
-Version: ${VERSION}-${REVISION}
+Version: ${VERSION}
 Section: sound
 Priority: optional
 Architecture: all
