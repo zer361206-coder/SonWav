@@ -21,6 +21,8 @@ class Track:
     format: str
     bitrate: int
     sample_rate: int
+    bit_depth: int
+    codec: str
     file_size: int
     modified_at: float
     cover_path: str | None

@@ -460,6 +460,37 @@ listview.track-list > .track-row:selected {
   color: @sw_muted;
 }
 
+/* Audio quality badges under the artist/album. The neutral chips stay quiet;
+   only the dynamic lossless/hi-res badges borrow the accent. */
+.npv-quality {
+  margin-top: 2px;
+}
+
+.quality-chip {
+  font-size: 0.72em;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background-color: @sw_surface;
+  color: @sw_muted;
+}
+
+.quality-chip.format {
+  background-color: @sw_surface_active;
+  color: @window_fg_color;
+}
+
+.quality-chip.lossless {
+  background-color: @sw_surface_active;
+  color: @window_fg_color;
+}
+
+.quality-chip.hires,
+.quality-chip.dsd {
+  background-color: @sw_accent_soft;
+  color: @accent_color;
+}
+
 .npv-lyrics {
   padding-left: 40px;
 }

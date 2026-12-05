@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS tracks (
     format TEXT NOT NULL DEFAULT '',
     bitrate INTEGER NOT NULL DEFAULT 0,
     sample_rate INTEGER NOT NULL DEFAULT 0,
+    bit_depth INTEGER NOT NULL DEFAULT 0,
+    codec TEXT NOT NULL DEFAULT '',
     file_size INTEGER NOT NULL DEFAULT 0,
     modified_at REAL NOT NULL DEFAULT 0.0,
     cover_path TEXT,

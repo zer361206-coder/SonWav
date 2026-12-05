@@ -297,10 +297,10 @@ class LibraryScanner:
                         INSERT INTO tracks (
                             path, file_name, title, artist_id, album_id, album_artist,
                             genre, year, track_number, duration, format, bitrate,
-                            sample_rate, file_size, modified_at, cover_path,
+                            sample_rate, bit_depth, codec, file_size, modified_at, cover_path,
                             created_at, updated_at, missing, whitelisted_folder_id, excluded_reason
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL)
                         ON CONFLICT(path) DO UPDATE SET
                             file_name = excluded.file_name,
                             title = excluded.title,
@@ -314,6 +314,8 @@ class LibraryScanner:
                             format = excluded.format,
                             bitrate = excluded.bitrate,
                             sample_rate = excluded.sample_rate,
+                            bit_depth = excluded.bit_depth,
+                            codec = excluded.codec,
                             file_size = excluded.file_size,
                             modified_at = excluded.modified_at,
                             cover_path = excluded.cover_path,
@@ -336,6 +338,8 @@ class LibraryScanner:
                             meta.audio_format,
                             meta.bitrate,
                             meta.sample_rate,
+                            meta.bit_depth,
+                            meta.codec,
                             int(st.st_size),
                             float(st.st_mtime),
                             meta.cover_path,

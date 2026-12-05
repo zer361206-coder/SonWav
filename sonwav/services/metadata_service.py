@@ -26,6 +26,8 @@ class TrackMetadata:
     audio_format: str
     bitrate: int
     sample_rate: int
+    bit_depth: int
+    codec: str
     cover_path: str | None
 
 
@@ -148,7 +150,17 @@ class MetadataService:
             duration = float(getattr(info, "length", 0.0) or 0.0)
             bitrate = int(getattr(info, "bitrate", 0) or 0)
             sample_rate = int(getattr(info, "sample_rate", 0) or 0)
+            bit_depth = int(getattr(info, "bits_per_sample", 0) or 0)
             audio_format = file_path.suffix.lstrip(".").upper() or "AUDIO"
+            # Containers such as MP4 can hold either lossy AAC or lossless
+            # ALAC, so keep the codec name alongside the extension. Mutagen
+            # exposes it as ``codec`` on some formats and only as a description
+            # on others; falling back to the extension is enough for FLAC/WAV.
+            codec = str(getattr(info, "codec", "") or "").strip().lower()
+            if not codec:
+                codec = str(getattr(info, "codec_description", "") or "").strip().lower()
+            if not codec:
+                codec = file_path.suffix.lstrip(".").lower()
 
             cover_path: str | None = None
             if audio_raw is not None:
@@ -168,6 +180,8 @@ class MetadataService:
                 audio_format=audio_format,
                 bitrate=bitrate,
                 sample_rate=sample_rate,
+                bit_depth=bit_depth,
+                codec=codec,
                 cover_path=cover_path,
             )
         except Exception as exc:

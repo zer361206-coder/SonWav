@@ -12,6 +12,7 @@ from gi.repository import Adw, GLib, Gtk
 
 from sonwav.models import Track
 from sonwav.services.lyrics_service import Lyrics, LyricsService
+from sonwav.utils.audio_quality import QualityTag, quality_tags
 from sonwav.services.playback_service import PlaybackState
 from sonwav.services.queue_service import RepeatMode
 from sonwav.ui.animations import restart_animation
@@ -151,7 +152,56 @@ class NowPlayingView(Gtk.Box):
         self.album_label.set_max_width_chars(34)
         self.album_label.add_css_class("npv-album")
         art.append(self.album_label)
+
+        # Quality badges: format, bit depth, sample rate and bitrate on the
+        # first row; dynamic lossless / hi-res / DSD badges on the second.
+        # Two centred rows keep the chips tidy at both full and narrow widths,
+        # where a single row would overflow the artwork column.
+        self.quality_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.quality_box.add_css_class("npv-quality")
+        self.quality_box.set_halign(Gtk.Align.CENTER)
+        self.quality_primary = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.quality_primary.set_halign(Gtk.Align.CENTER)
+        self.quality_secondary = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.quality_secondary.set_halign(Gtk.Align.CENTER)
+        self.quality_box.append(self.quality_primary)
+        self.quality_box.append(self.quality_secondary)
+        self.quality_box.set_visible(False)
+        art.append(self.quality_box)
         return art
+
+    @staticmethod
+    def _quality_chip(tag: QualityTag) -> Gtk.Label:
+        chip = Gtk.Label(label=tag.text)
+        chip.add_css_class("quality-chip")
+        chip.add_css_class(tag.css_class)
+        chip.set_valign(Gtk.Align.CENTER)
+        if tag.tooltip:
+            chip.set_tooltip_text(tag.tooltip)
+        return chip
+
+    def _render_quality(self, track: Track | None) -> None:
+        for row in (self.quality_primary, self.quality_secondary):
+            while (child := row.get_first_child()) is not None:
+                row.remove(child)
+
+        if track is None:
+            self.quality_box.set_visible(False)
+            return
+
+        primary_classes = {"format", "depth", "rate", "bitrate"}
+        tags = quality_tags(track)
+        primary = [tag for tag in tags if tag.css_class in primary_classes]
+        secondary = [tag for tag in tags if tag.css_class not in primary_classes]
+
+        for tag in primary:
+            self.quality_primary.append(self._quality_chip(tag))
+        for tag in secondary:
+            self.quality_secondary.append(self._quality_chip(tag))
+
+        self.quality_primary.set_visible(bool(primary))
+        self.quality_secondary.set_visible(bool(secondary))
+        self.quality_box.set_visible(bool(tags))
 
     def _build_lyrics(self) -> Gtk.Widget:
         column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -316,6 +366,7 @@ class NowPlayingView(Gtk.Box):
             self.title_label.set_text("Not Playing")
             self.artist_label.set_text("Select a track")
             self.album_label.set_text("")
+            self._render_quality(None)
             self.cover.set_icon("audio-x-generic-symbolic")
             self._render_lyrics(None)
             return
@@ -323,6 +374,7 @@ class NowPlayingView(Gtk.Box):
         self.title_label.set_text(track.title)
         self.artist_label.set_text(track.artist_name)
         self.album_label.set_text(track.album_title)
+        self._render_quality(track)
         if track.cover_path and Path(track.cover_path).exists():
             self.cover.set_from_file(track.cover_path)
         else:

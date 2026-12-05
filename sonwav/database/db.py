@@ -50,8 +50,25 @@ class Database:
         with self._lock:
             conn = self.connect()
             conn.executescript(schema_sql)
+            self._migrate_tracks_table(conn)
             conn.commit()
             logger.info("SQLite database initialized at %s", self.db_path)
+
+    @staticmethod
+    def _migrate_tracks_table(conn: sqlite3.Connection) -> None:
+        """Add quality columns to databases created before they existed."""
+        columns = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(tracks)").fetchall()
+        }
+        if "bit_depth" not in columns:
+            conn.execute(
+                "ALTER TABLE tracks ADD COLUMN bit_depth INTEGER NOT NULL DEFAULT 0"
+            )
+        if "codec" not in columns:
+            conn.execute(
+                "ALTER TABLE tracks ADD COLUMN codec TEXT NOT NULL DEFAULT ''"
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -306,6 +323,8 @@ class Database:
             format=str(r["format"] or ""),
             bitrate=int(r["bitrate"] or 0),
             sample_rate=int(r["sample_rate"] or 0),
+            bit_depth=int(r["bit_depth"] or 0),
+            codec=str(r["codec"] or ""),
             file_size=int(r["file_size"] or 0),
             modified_at=float(r["modified_at"] or 0.0),
             cover_path=str(r["cover_path"]) if r["cover_path"] else None,
