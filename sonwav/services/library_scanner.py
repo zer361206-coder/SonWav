@@ -31,7 +31,6 @@ class ScanProgress:
     tracks_found: int
     skipped_blacklisted: int
     errors_count: int
-    completed: bool
     message: str
 
 
@@ -86,7 +85,7 @@ class LibraryScanner:
         try:
             self._emit(
                 on_progress,
-                ScanProgress("Scanning…", 0, 0, 0, False, "Scanning…"),
+                ScanProgress("Scanning…", 0, 0, 0, "Scanning…"),
             )
 
             whitelist_entries = self.db.get_whitelisted_folders()
@@ -183,7 +182,6 @@ class LibraryScanner:
                                     tracks_found,
                                     skipped_blacklisted,
                                     errors_count,
-                                    False,
                                     f"Found {tracks_found} tracks",
                                 ),
                             )
@@ -227,7 +225,6 @@ class LibraryScanner:
                 tracks_found=tracks_found,
                 skipped_blacklisted=skipped_blacklisted,
                 errors_count=errors_count,
-                completed=True,
                 message=summary,
             )
             self._emit(on_complete, done)
@@ -246,7 +243,6 @@ class LibraryScanner:
                 tracks_found=tracks_found,
                 skipped_blacklisted=skipped_blacklisted,
                 errors_count=errors_count + 1,
-                completed=True,
                 message=f"Scan failed: {exc}",
             )
             self._emit(on_complete, err_progress)

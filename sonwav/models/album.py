@@ -7,7 +7,6 @@ from dataclasses import dataclass
 class Album:
     id: int
     title: str
-    artist_id: int | None
     artist_name: str
     year: str
     cover_path: str | None

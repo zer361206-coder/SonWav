@@ -358,7 +358,6 @@ class PlaylistsView(Gtk.Box):
         tr_scroller = Gtk.ScrolledWindow(vexpand=True)
         tr_scroller.set_child(self.track_list)
         right_box.append(tr_scroller)
-        self.right_panel = right_box
         return right_box
 
     # ------------------------------------------------------------------

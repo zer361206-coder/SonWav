@@ -19,8 +19,6 @@ class FolderEntry:
     id: int
     path: str
     enabled: bool
-    created_at: str
-    updated_at: str
 
 
 class Database:
@@ -122,15 +120,13 @@ class Database:
     def get_whitelisted_folders(self) -> list[FolderEntry]:
         with self._lock:
             rows = self.connect().execute(
-                "SELECT id, path, enabled, created_at, updated_at FROM whitelisted_folders ORDER BY path ASC"
+                "SELECT id, path, enabled FROM whitelisted_folders ORDER BY path ASC"
             ).fetchall()
             return [
                 FolderEntry(
                     id=int(r["id"]),
                     path=str(r["path"]),
                     enabled=bool(r["enabled"]),
-                    created_at=str(r["created_at"]),
-                    updated_at=str(r["updated_at"]),
                 )
                 for r in rows
             ]
@@ -154,15 +150,13 @@ class Database:
     def get_blacklisted_folders(self) -> list[FolderEntry]:
         with self._lock:
             rows = self.connect().execute(
-                "SELECT id, path, enabled, created_at, updated_at FROM blacklisted_folders ORDER BY path ASC"
+                "SELECT id, path, enabled FROM blacklisted_folders ORDER BY path ASC"
             ).fetchall()
             return [
                 FolderEntry(
                     id=int(r["id"]),
                     path=str(r["path"]),
                     enabled=bool(r["enabled"]),
-                    created_at=str(r["created_at"]),
-                    updated_at=str(r["updated_at"]),
                 )
                 for r in rows
             ]
@@ -277,7 +271,7 @@ class Database:
         with self._lock:
             rows = self.connect().execute(
                 """
-                SELECT al.id, al.title, al.artist_id,
+                SELECT al.id, al.title,
                        COALESCE(ar.name, 'Unknown Artist') AS artist_name,
                        al.year, al.cover_path,
                        COUNT(t.id) AS track_count
@@ -293,7 +287,6 @@ class Database:
                 Album(
                     id=int(r["id"]),
                     title=str(r["title"]),
-                    artist_id=int(r["artist_id"]) if r["artist_id"] is not None else None,
                     artist_name=str(r["artist_name"]),
                     year=str(r["year"] or ""),
                     cover_path=str(r["cover_path"]) if r["cover_path"] else None,
@@ -309,11 +302,8 @@ class Database:
         return Track(
             id=int(r["id"]),
             path=str(r["path"]),
-            file_name=str(r["file_name"]),
             title=str(r["title"]),
-            artist_id=int(r["artist_id"]) if r["artist_id"] is not None else None,
             artist_name=str(r["artist_name"] or "Unknown Artist"),
-            album_id=int(r["album_id"]) if r["album_id"] is not None else None,
             album_title=str(r["album_title"] or "Unknown Album"),
             album_artist=str(r["album_artist"] or ""),
             genre=str(r["genre"] or ""),
@@ -326,15 +316,7 @@ class Database:
             bit_depth=int(r["bit_depth"] or 0),
             codec=str(r["codec"] or ""),
             file_size=int(r["file_size"] or 0),
-            modified_at=float(r["modified_at"] or 0.0),
             cover_path=str(r["cover_path"]) if r["cover_path"] else None,
-            created_at=str(r["created_at"]),
-            updated_at=str(r["updated_at"]),
-            missing=bool(r["missing"]),
-            whitelisted_folder_id=(
-                int(r["whitelisted_folder_id"]) if r["whitelisted_folder_id"] is not None else None
-            ),
-            excluded_reason=str(r["excluded_reason"]) if r["excluded_reason"] else None,
         )
 
     def get_tracks(
@@ -386,22 +368,6 @@ class Database:
         with self._lock:
             rows = self.connect().execute(sql, params).fetchall()
             return [self._row_to_track(r) for r in rows]
-
-    def get_track_by_id(self, track_id: int) -> Track | None:
-        with self._lock:
-            row = self.connect().execute(
-                """
-                SELECT t.*,
-                       COALESCE(ar.name, 'Unknown Artist') AS artist_name,
-                       COALESCE(al.title, 'Unknown Album') AS album_title
-                FROM tracks t
-                LEFT JOIN artists ar ON ar.id = t.artist_id
-                LEFT JOIN albums al ON al.id = t.album_id
-                WHERE t.id = ?
-                """,
-                (track_id,),
-            ).fetchone()
-            return self._row_to_track(row) if row else None
 
     def get_all_track_index_for_scan(self) -> dict[str, tuple[int, float, bool, str | None, int | None]]:
         with self._lock:
@@ -472,7 +438,7 @@ class Database:
         with self._lock:
             rows = self.connect().execute(
                 """
-                SELECT p.id, p.name, p.created_at, p.updated_at,
+                SELECT p.id, p.name,
                        COUNT(pt.id) AS track_count
                 FROM playlists p
                 LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
@@ -484,8 +450,6 @@ class Database:
                 Playlist(
                     id=int(r["id"]),
                     name=str(r["name"]),
-                    created_at=str(r["created_at"]),
-                    updated_at=str(r["updated_at"]),
                     track_count=int(r["track_count"]),
                 )
                 for r in rows

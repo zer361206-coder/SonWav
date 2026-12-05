@@ -38,7 +38,6 @@ class TrackRow(Gtk.Box):
 
         self.track: Track | None = None
         self.position = 0
-        self._now_playing = False
         self._on_play = on_play
         self._on_enqueue = on_enqueue
         self._on_add_to_playlist = on_add_to_playlist
@@ -110,13 +109,11 @@ class TrackRow(Gtk.Box):
 
     def unbind(self) -> None:
         self.track = None
-        self._now_playing = False
         self.remove_css_class("now-playing")
         self.indicator.set_state(False, False)
 
     def set_now_playing(self, track_id: int | None, playing: bool) -> None:
         is_current = self.track is not None and self.track.id == track_id
-        self._now_playing = is_current
         if is_current:
             self.add_css_class("now-playing")
         else:

@@ -25,7 +25,6 @@ class LyricWord:
 class LyricLine:
     time: float | None
     text: str
-    words: list[LyricWord] | None = None
     romaji: str | None = None
     translation: str | None = None
 
@@ -34,7 +33,6 @@ class LyricLine:
 class Lyrics:
     lines: list[LyricLine]
     synced: bool
-    source: str
 
     @property
     def is_empty(self) -> bool:
@@ -186,7 +184,7 @@ def _parse_lrc(text: str) -> tuple[list[LyricLine], bool]:
         if not line_times:
             line_times = [words[0].time] if words else []
         for line_time in line_times:
-            timed.append(LyricLine(line_time, content, words or None))
+            timed.append(LyricLine(line_time, content))
 
     if saw_timestamp and timed:
         timed.sort(key=lambda item: item.time or 0.0)
@@ -324,7 +322,7 @@ class LyricsService:
                     continue
             lines, synced = _parse_lrc(text)
             if lines:
-                return Lyrics(lines, synced, f"file:{candidate.name}")
+                return Lyrics(lines, synced)
 
         text = _embedded_lyrics(track)
         if not text:
@@ -332,4 +330,4 @@ class LyricsService:
         lines, synced = _parse_lrc(text)
         if not lines:
             return None
-        return Lyrics(lines, synced, "tags")
+        return Lyrics(lines, synced)

@@ -50,7 +50,6 @@ class NowPlayingView(Gtk.Box):
         self._lyrics_service = lyrics_service
         self._on_seek = on_seek
         self._on_volume = on_volume
-        self._track: Track | None = None
         self._lyrics = None
         self._synced_times: list[float] = []
         self._line_labels: list[Gtk.Label] = []
@@ -361,7 +360,6 @@ class NowPlayingView(Gtk.Box):
     # Public API
     # ------------------------------------------------------------------
     def set_track(self, track: Track | None) -> None:
-        self._track = track
         if track is None:
             self.title_label.set_text("Not Playing")
             self.artist_label.set_text("Select a track")

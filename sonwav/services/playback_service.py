@@ -28,7 +28,6 @@ class PlaybackService:
         Gst.init(None)
         self.queue_service = queue_service
         self._lock = threading.Lock()
-        self._switch_generation = 0
 
         self._playbin = Gst.ElementFactory.make("playbin", "player")
         if self._playbin is None:
@@ -98,7 +97,6 @@ class PlaybackService:
             return
 
         with self._lock:
-            self._switch_generation += 1
             self._playbin.set_state(Gst.State.READY)
             self._playbin.set_property("uri", file_path.as_uri())
             result = self._playbin.set_state(Gst.State.PLAYING)
@@ -174,11 +172,6 @@ class PlaybackService:
         _, dur = self.get_position_duration()
         if self.on_position_updated:
             self.on_position_updated(max(0.0, seconds), dur)
-
-    def seek_relative(self, delta_seconds: float) -> None:
-        pos, dur = self.get_position_duration()
-        target = max(0.0, min(dur if dur > 0 else pos + delta_seconds, pos + delta_seconds))
-        self.seek_to(target)
 
     def get_position_duration(self) -> tuple[float, float]:
         ok_pos, pos_ns = self._playbin.query_position(Gst.Format.TIME)

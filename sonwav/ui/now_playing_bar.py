@@ -44,7 +44,6 @@ class NowPlayingBar(Gtk.Box):
         self._updating_seek = False
         self._updating_volume = False
         self._state = PlaybackState.STOPPED
-        self._track: Track | None = None
         self._repeat_mode = RepeatMode.OFF
         self._on_shuffle_toggle = on_shuffle_toggle
 
@@ -223,8 +222,6 @@ class NowPlayingBar(Gtk.Box):
     # Public API
     # ------------------------------------------------------------------
     def set_track(self, track: Track | None) -> None:
-        self._track = track
-
         if track is None:
             self.title_label.set_text("Not Playing")
             self.artist_label.set_text("Select a track")
