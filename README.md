@@ -10,7 +10,7 @@ SonWav adalah music player offline untuk Linux Debian/Ubuntu menggunakan Python 
 ## Paket .deb
 ```bash
 ./packaging/build_deb.sh      # menghasilkan sonwav_<versi>_all.deb
-sudo apt install ./sonwav_0.2.0-1_all.deb
+sudo apt install ./sonwav_0.2.1-1_all.deb
 ```
 Package memakai Python sistem dan paket GTK/GStreamer dari distro; tidak perlu `.venv`.
 
@@ -21,7 +21,7 @@ Package memakai Python sistem dan paket GTK/GStreamer dari distro; tidak perlu `
 - Tekan **F11** atau tombol full screen di mini player untuk membuka tampilan Now Playing layar penuh dengan cover besar dan lirik.
 - Tekan **Esc** atau tombol di kanan atas untuk kembali.
 - Pemisah antara cover dan lirik permanen dan tidak bisa digeser; pada jendela pendek pemisah ikut hilang bersama cover.
-- Di bawah judul dan artist tampil tag kualitas audio: format file, bit depth, sampling rate, bitrate, serta badge dinamis **Lossless** dan **Hi-Res** (file dianggap hi-res jika lossless dengan sample rate di atas 48 kHz atau bit depth di atas 16-bit; DSD selalu hi-res).
+- Di bawah judul dan artist tampil tag kualitas audio: format file, bit depth, sampling rate, bitrate, serta salah satu badge dinamis **Lossless** atau **Hi-Res** (saling eksklusif; file dianggap hi-res jika lossless dengan sample rate di atas 48 kHz atau bit depth di atas 16-bit, dan DSD selalu hi-res).
 - Lirik dibaca dari file `.lrc` di samping file audio (nama sama, mis. `lagu.flac` + `lagu.lrc`), dari folder `lyrics/`, atau dari tag lirik di dalam file audio.
 - LRC dengan timestamp akan menyorot baris aktif dan menggulir otomatis mengikuti playback.
 - LRC enhanced dengan timestamp per kata (`<mm:ss.xxx>`) dan prefiks `v1:` juga didukung; sorotan lirik tetap dilakukan per baris, bukan per kata.

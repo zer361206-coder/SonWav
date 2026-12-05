@@ -143,12 +143,14 @@ def quality_tags(track: Track) -> list[QualityTag]:
     if is_dsd(track):
         tags.append(QualityTag("DSD", "dsd", "Direct Stream Digital"))
 
-    if is_lossless(track):
-        tags.append(QualityTag("Lossless", "lossless", "Lossless audio"))
-
+    # Lossless and Hi-Res are mutually exclusive on purpose: Hi-Res already
+    # implies lossless, so a hi-res track shows only the stronger badge
+    # instead of stacking both.
     if is_hires(track):
         detail = " / ".join(part for part in (f"{track.bit_depth}-bit" if track.bit_depth else "", rate) if part)
         tooltip = f"Hi-Res Audio · {detail}" if detail else "Hi-Res Audio"
         tags.append(QualityTag("Hi-Res", "hires", tooltip))
+    elif is_lossless(track):
+        tags.append(QualityTag("Lossless", "lossless", "Lossless audio"))
 
     return tags
