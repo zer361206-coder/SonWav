@@ -7,7 +7,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gio, GLib, GObject, Gtk, Pango
 
-from sonwav.models import Album, Artist, Track
+from sonwav.models import Track
 from sonwav.ui.animations import restart_animation
 from sonwav.ui.widgets import PlaybackIndicator, flat_icon_button
 from sonwav.utils.file_utils import format_file_size
@@ -129,7 +129,7 @@ class TrackListView(Gtk.Box):
         on_enqueue: Callable[[Track], None],
         on_add_to_playlist: Callable[[Track], None],
         on_refresh: Callable[[], None],
-        on_filter_changed: Callable[[str, int | None, int | None, str], None],
+        on_filter_changed: Callable[[str, str], None],
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.add_css_class("browser-page")
@@ -145,9 +145,6 @@ class TrackListView(Gtk.Box):
         self._on_filter_changed = on_filter_changed
 
         self._tracks: list[Track] = []
-        self._artists: list[Artist] = []
-        self._albums: list[Album] = []
-        self._suppress_filters = False
         self._current_track_id: int | None = None
         self._playing = False
         self._bound_rows: set[TrackRow] = set()
@@ -170,18 +167,6 @@ class TrackListView(Gtk.Box):
         self.search_entry.set_hexpand(True)
         self.search_entry.connect("search-changed", lambda _e: self._emit_filters())
         toolbar.append(self.search_entry)
-
-        self._artist_model = Gtk.StringList.new(["All Artists"])
-        self.artist_dropdown = Gtk.DropDown(model=self._artist_model)
-        self.artist_dropdown.set_tooltip_text("Filter by artist")
-        self.artist_dropdown.connect("notify::selected", lambda _d, _p: self._emit_filters())
-        toolbar.append(self.artist_dropdown)
-
-        self._album_model = Gtk.StringList.new(["All Albums"])
-        self.album_dropdown = Gtk.DropDown(model=self._album_model)
-        self.album_dropdown.set_tooltip_text("Filter by album")
-        self.album_dropdown.connect("notify::selected", lambda _d, _p: self._emit_filters())
-        toolbar.append(self.album_dropdown)
 
         self._sort_keys = ["title", "artist", "album", "duration", "date_added"]
         self.sort_dropdown = Gtk.DropDown.new_from_strings(
@@ -334,27 +319,8 @@ class TrackListView(Gtk.Box):
         for row in self._bound_rows:
             row.set_now_playing(track_id, playing)
 
-    def set_filter_options(self, artists: list[Artist], albums: list[Album]) -> None:
-        self._suppress_filters = True
-        try:
-            self._artists = artists
-            self._albums = albums
-            self.artist_dropdown.set_model(Gtk.StringList.new(["All Artists"] + [a.name for a in artists]))
-            self.album_dropdown.set_model(Gtk.StringList.new(["All Albums"] + [al.title for al in albums]))
-        finally:
-            self._suppress_filters = False
-
-    def select_artist_filter(self, artist_id: int) -> None:
-        for idx, artist in enumerate(self._artists, start=1):
-            if artist.id == artist_id:
-                self.artist_dropdown.set_selected(idx)
-                break
-
-    def select_album_filter(self, album_id: int) -> None:
-        for idx, album in enumerate(self._albums, start=1):
-            if album.id == album_id:
-                self.album_dropdown.set_selected(idx)
-                break
+    def set_search_text(self, text: str) -> None:
+        self.search_entry.set_text(text)
 
     def focus_search(self) -> None:
         self.search_entry.grab_focus()
@@ -375,17 +341,9 @@ class TrackListView(Gtk.Box):
         restart_animation(self.toolbar, "header-enter")
 
     def _emit_filters(self) -> None:
-        if self._suppress_filters:
-            return
         search = self.search_entry.get_text()
-
-        art_idx = self.artist_dropdown.get_selected()
-        artist_id = self._artists[art_idx - 1].id if 0 < art_idx <= len(self._artists) else None
-
-        alb_idx = self.album_dropdown.get_selected()
-        album_id = self._albums[alb_idx - 1].id if 0 < alb_idx <= len(self._albums) else None
 
         sort_idx = self.sort_dropdown.get_selected()
         sort_by = self._sort_keys[sort_idx] if 0 <= sort_idx < len(self._sort_keys) else "title"
 
-        self._on_filter_changed(search, artist_id, album_id, sort_by)
+        self._on_filter_changed(search, sort_by)

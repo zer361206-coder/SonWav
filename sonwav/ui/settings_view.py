@@ -21,6 +21,7 @@ from sonwav.services.folder_rules import (
     validate_whitelist_folder,
 )
 from sonwav.services.library_scanner import LibraryScanner
+from sonwav.services.lyrics_service import ONLINE_PROVIDERS
 from sonwav.ui.animations import restart_animation
 from sonwav.ui.widgets import action_row
 from sonwav.utils.cover_art import clear_cover_cache
@@ -72,6 +73,7 @@ class SettingsView(Gtk.ScrolledWindow):
         on_library_changed: Callable[[], None],
         on_theme_changed: Callable[[str], None],
         on_volume_default_changed: Callable[[float], None],
+        on_crossfade_changed: Callable[[float], None],
         on_toast: Callable[[str], None],
         on_app_data_removed: Callable[[], None],
         get_parent_window: Callable[[], Gtk.Window | None],
@@ -84,6 +86,7 @@ class SettingsView(Gtk.ScrolledWindow):
         self._on_library_changed = on_library_changed
         self._on_theme_changed = on_theme_changed
         self._on_volume_default_changed = on_volume_default_changed
+        self._on_crossfade_changed = on_crossfade_changed
         self._on_toast = on_toast
         self._on_app_data_removed = on_app_data_removed
         self._get_parent_window = get_parent_window
@@ -220,6 +223,40 @@ class SettingsView(Gtk.ScrolledWindow):
         container.append(gen_group)
 
         # --------------------------------------------------------------
+        # Playback & online lyrics
+        # --------------------------------------------------------------
+        playback_group = Adw.PreferencesGroup(
+            title="Playback &amp; Lyrics",
+            description="Crossfade and the providers used when a track has no local lyrics.",
+        )
+
+        self.crossfade_row = Adw.SpinRow.new_with_range(1.0, 5.0, 0.5)
+        self.crossfade_row.set_title("Crossfade duration")
+        self.crossfade_row.set_subtitle("Overlap between consecutive tracks (1–5 seconds)")
+        self.crossfade_row.set_digits(1)
+        self.crossfade_row.connect("notify::value", self._on_crossfade_selected)
+        playback_group.add(self.crossfade_row)
+
+        self.online_lyrics_switch = self._add_switch_row(
+            playback_group,
+            title="Search online lyrics",
+            subtitle="Look up lyrics when no sidecar file or embedded tag exists",
+            on_toggled=self._on_online_lyrics_toggled,
+        )
+
+        self.provider_switches: dict[str, Gtk.Switch] = {}
+        for provider in ONLINE_PROVIDERS:
+            switch = self._add_switch_row(
+                playback_group,
+                title=provider.label,
+                subtitle="Use this provider when searching online",
+                on_toggled=lambda sw, _pspec, key=provider.key: self._on_provider_toggled(sw, key),
+            )
+            self.provider_switches[provider.key] = switch
+
+        container.append(playback_group)
+
+        # --------------------------------------------------------------
         # Bagian 4: Reset & Penghapusan Data XDG
         # --------------------------------------------------------------
         data_group = Adw.PreferencesGroup(
@@ -261,7 +298,7 @@ class SettingsView(Gtk.ScrolledWindow):
 
         container.append(data_group)
 
-        self._sections = [self.wl_group, self.bl_group, gen_group, data_group]
+        self._sections = [self.wl_group, self.bl_group, gen_group, playback_group, data_group]
         for section in self._sections:
             section.add_css_class("settings-section")
 
@@ -316,8 +353,15 @@ class SettingsView(Gtk.ScrolledWindow):
             self.close_row.set_selected(1 if close_val == "background" else 0)
 
             self.default_vol_scale.set_value(self.config.get_float("default_volume", 0.8))
+
+            crossfade = self.config.get_float("crossfade_seconds", 1.0)
+            self.crossfade_row.set_value(max(1.0, min(5.0, crossfade)))
+            self.online_lyrics_switch.set_active(self.config.get_bool("online_lyrics"))
+            for key, switch in self.provider_switches.items():
+                switch.set_active(self.config.get_bool(f"lyrics_provider_{key}"))
         finally:
             self._suppress_switches = False
+        self._update_provider_sensitivity()
 
         if self._folders_dirty:
             self.refresh_folder_lists()
@@ -518,6 +562,29 @@ class SettingsView(Gtk.ScrolledWindow):
         vol = scale.get_value()
         self.config.set_float("default_volume", vol)
         self._on_volume_default_changed(vol)
+
+    def _on_crossfade_selected(self, row: Adw.SpinRow, _pspec: object) -> None:
+        if self._suppress_switches:
+            return
+        seconds = max(1.0, min(5.0, row.get_value()))
+        self.config.set_float("crossfade_seconds", seconds)
+        self._on_crossfade_changed(seconds)
+
+    def _on_online_lyrics_toggled(self, sw: Gtk.Switch, _pspec: object) -> None:
+        if self._suppress_switches:
+            return
+        self.config.set_bool("online_lyrics", sw.get_active())
+        self._update_provider_sensitivity()
+
+    def _on_provider_toggled(self, sw: Gtk.Switch, key: str) -> None:
+        if self._suppress_switches:
+            return
+        self.config.set_bool(f"lyrics_provider_{key}", sw.get_active())
+
+    def _update_provider_sensitivity(self) -> None:
+        enabled = self.config.get_bool("online_lyrics")
+        for switch in self.provider_switches.values():
+            switch.set_sensitive(enabled)
 
     def _clear_cache(self) -> None:
         removed = clear_cover_cache()

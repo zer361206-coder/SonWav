@@ -81,10 +81,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.lyrics_service = LyricsService()
         self._fullscreen_active = False
         self._size_poll_source: int | None = None
+        self._loading_source: int | None = None
 
         self._search_text = ""
-        self._filter_artist_id: int | None = None
-        self._filter_album_id: int | None = None
         self._sort_by = "title"
 
         self.toast_overlay = Adw.ToastOverlay()
@@ -171,6 +170,7 @@ class MainWindow(Adw.ApplicationWindow):
             on_library_changed=self.reload_library_views,
             on_theme_changed=on_theme_changed,
             on_volume_default_changed=self._on_volume_changed,
+            on_crossfade_changed=self.playback.set_crossfade,
             on_toast=self.show_toast,
             on_app_data_removed=self._on_quit_requested,
             get_parent_window=lambda: self,
@@ -205,6 +205,7 @@ class MainWindow(Adw.ApplicationWindow):
         # never contributes its large minimum size to the window while closed.
         self.now_playing_view = NowPlayingView(
             lyrics_service=self.lyrics_service,
+            get_lyrics_providers=lambda: self.lyrics_service.online_providers(self.config),
             on_prev=self.playback.previous_track,
             on_play_pause=self.playback.toggle_play_pause,
             on_next=lambda: self.playback.next_track(auto_advance=False),
@@ -223,7 +224,17 @@ class MainWindow(Adw.ApplicationWindow):
 
         self._install_breakpoints()
 
-        self.toast_overlay.set_child(self.shell_overlay)
+        # A short splash keeps the first frame calm while the library views
+        # finish their initial load; the shell is already built underneath.
+        self.loading_view = self._build_loading_view()
+        self.app_stack = Gtk.Stack()
+        self.app_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.app_stack.set_transition_duration(260)
+        self.app_stack.add_named(self.loading_view, "loading")
+        self.app_stack.add_named(self.shell_overlay, "shell")
+        self.app_stack.set_visible_child_name("loading")
+
+        self.toast_overlay.set_child(self.app_stack)
         self.set_content(self.toast_overlay)
 
         settings = Gtk.Settings.get_default()
@@ -237,6 +248,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.playback.on_position_updated = self._on_position_updated
         self.playback.on_error = self.show_toast
 
+        self.playback.set_crossfade(self.config.get_float("crossfade_seconds", 1.0))
         init_vol = self.config.get_float("default_volume", 0.8)
         self.playback.set_volume(init_vol)
         self.now_playing_bar.set_volume_display(init_vol, False)
@@ -253,6 +265,40 @@ class MainWindow(Adw.ApplicationWindow):
         if current_track:
             self.now_playing_bar.set_track(current_track)
         self._sync_now_playing()
+        self._loading_source = GLib.timeout_add(850, self._finish_loading)
+
+    def _build_loading_view(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        box.add_css_class("loading-screen")
+        box.set_halign(Gtk.Align.CENTER)
+        box.set_valign(Gtk.Align.CENTER)
+        box.set_hexpand(True)
+        box.set_vexpand(True)
+
+        logo_path = Path(__file__).resolve().parent.parent / "assets" / "sonwav-logo.png"
+        logo = Gtk.Picture.new_for_filename(str(logo_path))
+        logo.set_content_fit(Gtk.ContentFit.CONTAIN)
+        logo.set_size_request(96, 96)
+        logo.set_halign(Gtk.Align.CENTER)
+        box.append(logo)
+
+        title = Gtk.Label(label="Enjoy your music")
+        title.add_css_class("loading-title")
+        box.append(title)
+
+        self.loading_spinner = Gtk.Spinner()
+        self.loading_spinner.add_css_class("loading-spinner")
+        self.loading_spinner.set_size_request(34, 34)
+        self.loading_spinner.set_halign(Gtk.Align.CENTER)
+        self.loading_spinner.start()
+        box.append(self.loading_spinner)
+        return box
+
+    def _finish_loading(self) -> bool:
+        self._loading_source = None
+        self.loading_spinner.stop()
+        self.app_stack.set_visible_child_name("shell")
+        return GLib.SOURCE_REMOVE
 
     def _build_browser_page(self, heading_text: str) -> dict[str, Gtk.Widget]:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -282,12 +328,8 @@ class MainWindow(Adw.ApplicationWindow):
         """
 
         bar = self.now_playing_bar
-        library = self.track_list_view
         playlists = self.playlists_view
 
-        medium = [
-            (library.album_dropdown, "visible", _breakpoint_bool(False)),
-        ]
         fullscreen_narrow = [
             (self.now_playing_view.album_label, "visible", _breakpoint_bool(False)),
             (self.now_playing_view.control_area, "width-request", _breakpoint_int(-1)),
@@ -296,8 +338,7 @@ class MainWindow(Adw.ApplicationWindow):
             (self.now_playing_view.art, "width-request", _breakpoint_int(280)),
             (self.now_playing_view.title_label, "ellipsize", _breakpoint_ellipsize(Pango.EllipsizeMode.NONE)),
         ]
-        compact = medium + fullscreen_narrow + [
-            (library.artist_dropdown, "visible", _breakpoint_bool(False)),
+        compact = fullscreen_narrow + [
             (bar.shuffle_btn, "visible", _breakpoint_bool(False)),
             (bar.repeat_btn, "visible", _breakpoint_bool(False)),
         ]
@@ -318,7 +359,6 @@ class MainWindow(Adw.ApplicationWindow):
             (bar.volume_scale, "visible", _breakpoint_bool(False)),
         ]
 
-        install("max-width: 980px", medium)
         install("max-width: 860px", fullscreen_narrow)
         install("max-width: 820px", compact)
         install("max-width: 700px", narrow)
@@ -358,7 +398,6 @@ class MainWindow(Adw.ApplicationWindow):
     def reload_library_views(self) -> None:
         artists = self.db.get_artists()
         albums = self.db.get_albums()
-        self.track_list_view.set_filter_options(artists, albums)
         self._refresh_tracks()
         self._populate_artists_browser(artists)
         self._populate_albums_browser(albums)
@@ -366,24 +405,11 @@ class MainWindow(Adw.ApplicationWindow):
         self.queue_view.refresh_if_visible()
 
     def _refresh_tracks(self) -> None:
-        tracks = self.db.get_tracks(
-            search=self._search_text,
-            artist_id=self._filter_artist_id,
-            album_id=self._filter_album_id,
-            sort_by=self._sort_by,
-        )
+        tracks = self.db.get_tracks(search=self._search_text, sort_by=self._sort_by)
         self.track_list_view.set_tracks(tracks)
 
-    def _on_filters_changed(
-        self,
-        search: str,
-        artist_id: int | None,
-        album_id: int | None,
-        sort_by: str,
-    ) -> None:
+    def _on_filters_changed(self, search: str, sort_by: str) -> None:
         self._search_text = search
-        self._filter_artist_id = artist_id
-        self._filter_album_id = album_id
         self._sort_by = sort_by
         self._refresh_tracks()
 
@@ -407,7 +433,7 @@ class MainWindow(Adw.ApplicationWindow):
             btn.set_icon_name("go-next-symbolic")
             btn.add_css_class("browser-action")
             btn.set_valign(Gtk.Align.CENTER)
-            btn.connect("clicked", lambda _b, aid=artist.id: self._open_artist_tracks(aid))
+            btn.connect("clicked", lambda _b, name=artist.name: self._open_artist_tracks(name))
             row.add_suffix(btn)
             lb.append(row)
 
@@ -435,17 +461,17 @@ class MainWindow(Adw.ApplicationWindow):
             btn.set_icon_name("go-next-symbolic")
             btn.add_css_class("browser-action")
             btn.set_valign(Gtk.Align.CENTER)
-            btn.connect("clicked", lambda _b, alid=album.id: self._open_album_tracks(alid))
+            btn.connect("clicked", lambda _b, title=album.title: self._open_album_tracks(title))
             row.add_suffix(btn)
             lb.append(row)
 
-    def _open_artist_tracks(self, artist_id: int) -> None:
+    def _open_artist_tracks(self, artist_name: str) -> None:
         self.sidebar.select("library")
-        self.track_list_view.select_artist_filter(artist_id)
+        self.track_list_view.set_search_text(artist_name)
 
-    def _open_album_tracks(self, album_id: int) -> None:
+    def _open_album_tracks(self, album_title: str) -> None:
         self.sidebar.select("library")
-        self.track_list_view.select_album_filter(album_id)
+        self.track_list_view.set_search_text(album_title)
 
     def start_library_scan(self) -> None:
         started = self.scanner.start_scan(

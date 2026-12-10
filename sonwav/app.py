@@ -15,6 +15,7 @@ from sonwav.services.library_scanner import LibraryScanner
 from sonwav.services.playback_service import PlaybackService
 from sonwav.services.playlist_service import PlaylistService
 from sonwav.services.queue_service import QueueService
+from sonwav.ui.icon import install_application_icon
 from sonwav.ui.main_window import MainWindow
 from sonwav.ui.style import install_styles
 
@@ -38,6 +39,7 @@ class SonWavApplication(Adw.Application):
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
         ensure_app_dirs()
+        install_application_icon()
         install_styles()
 
         self.db = Database(get_db_path())

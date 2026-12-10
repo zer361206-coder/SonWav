@@ -528,7 +528,8 @@ listview.track-list > .track-row:selected {
 }
 
 .npv-line {
-  font-size: 1.15em;
+  font-family: "Rubik", sans-serif;
+  font-size: 1.30em;
   color: @sw_muted;
   transition: color 160ms ease-out;
 }
@@ -549,22 +550,26 @@ listview.track-list > .track-row:selected {
 }
 
 .npv-aux-romaji {
+  font-family: "Rubik", sans-serif;
   font-size: 0.82em;
   color: @sw_muted;
 }
 
 .npv-aux-translation {
+  font-family: "Rubik", sans-serif;
   font-size: 0.88em;
   color: alpha(@window_fg_color, 0.82);
 }
 
 .npv-lyrics-empty {
+  font-family: "Rubik", sans-serif;
   font-size: 1.12em;
   font-weight: 600;
   color: @window_fg_color;
 }
 
 .npv-lyrics-hint {
+  font-family: "Rubik", sans-serif;
   font-size: 0.9em;
   color: @sw_muted;
 }
@@ -619,6 +624,24 @@ listview.track-list > .track-row:selected {
 
 .reduce-motion .npv-line {
   transition: none;
+}
+
+/* Startup splash ------------------------------------------------------ */
+.loading-screen {
+  background-color: @window_bg_color;
+}
+
+.loading-title {
+  font-family: "Rubik", sans-serif;
+  font-size: 1.60em;
+  font-weight: 700;
+  color: @window_fg_color;
+}
+
+.loading-spinner {
+  color: @accent_color;
+  min-width: 34px;
+  min-height: 34px;
 }
 """
 

@@ -24,6 +24,12 @@ def get_data_dir() -> Path:
     return _xdg_base("XDG_DATA_HOME", ".local/share") / APP_DIR_NAME
 
 
+def get_icons_dir() -> Path:
+    """User icon theme root (``$XDG_DATA_HOME/icons``)."""
+
+    return _xdg_base("XDG_DATA_HOME", ".local/share") / "icons"
+
+
 def get_cache_dir() -> Path:
     return _xdg_base("XDG_CACHE_HOME", ".cache") / APP_DIR_NAME
 

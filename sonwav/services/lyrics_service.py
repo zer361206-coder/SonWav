@@ -3,13 +3,24 @@ from __future__ import annotations
 import base64
 import binascii
 import bisect
+import json
 import logging
 import re
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
+from typing import Callable
 
 import mutagen
 
+from sonwav import __version__
 from sonwav.models import Track
 
 logger = logging.getLogger(__name__)
@@ -39,6 +50,22 @@ class Lyrics:
         return not self.lines
 
 
+@dataclass(frozen=True, slots=True)
+class LyricsProvider:
+    key: str
+    label: str
+
+
+# Search order follows the feature request: the Apple-backed sources are fast
+# and word-synced, while LRCLIB is the broad community fallback.
+ONLINE_PROVIDERS: tuple[LyricsProvider, ...] = (
+    LyricsProvider("lrcred", "lrc.red"),
+    LyricsProvider("zarz", "Zarz-LRC"),
+    LyricsProvider("lyricsplus", "LyricsPlus"),
+    LyricsProvider("betterlyrics", "BetterLyrics"),
+    LyricsProvider("lrclib", "LRCLIB"),
+)
+
 # Standard LRC uses [mm:ss.xx] line stamps. Enhanced LRC adds <mm:ss.xx> word
 # stamps, and may prefix a line with a voice marker such as "v1:".
 _LRC_TIMESTAMP = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
@@ -61,6 +88,13 @@ _LYRIC_KEYS = (
     "\xa9lyr",
     "\u00a9lyr",
 )
+
+_USER_AGENT = f"SonWav/{__version__} (https://github.com/zer361206-coder/SonWav)"
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_PROVIDER_TIMEOUT = 8.0
+_SEARCH_BUDGET = 20.0
+_ONLINE_CACHE_TTL = 30 * 60.0
+_ONLINE_CACHE_MAX = 128
 
 
 def _stamp_seconds(stamp: re.Match[str]) -> float:
@@ -193,6 +227,67 @@ def _parse_lrc(text: str) -> tuple[list[LyricLine], bool]:
     return plain, False
 
 
+def _text_to_lyrics(text: str) -> Lyrics | None:
+    if not text or not text.strip():
+        return None
+    lowered = text.lstrip().lower()
+    if lowered.startswith(("<!doctype html", "<html")):
+        return None
+    lines, synced = _parse_lrc(text)
+    if not lines:
+        return None
+    return Lyrics(lines, synced)
+
+
+def _clock_seconds(value: str) -> float | None:
+    """Parse TTML clock values such as ``27.395`` or ``00:00:27.395``."""
+    value = value.strip().rstrip("s")
+    if not value:
+        return None
+    try:
+        parts = value.split(":")
+        if len(parts) == 1:
+            return float(parts[0])
+        seconds = 0.0
+        for part in parts:
+            seconds = seconds * 60.0 + float(part)
+        return seconds
+    except ValueError:
+        return None
+
+
+def _parse_ttml(text: str) -> Lyrics | None:
+    """Extract line-level timings from Apple-style TTML lyrics."""
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        logger.debug("Invalid TTML lyrics: %s", exc)
+        return None
+
+    lines: list[LyricLine] = []
+    for element in root.iter():
+        tag = element.tag.rsplit("}", 1)[-1]
+        if tag != "p":
+            continue
+        stamp = element.attrib.get("begin")
+        if not stamp:
+            for child in element.iter():
+                if child.attrib.get("begin"):
+                    stamp = child.attrib["begin"]
+                    break
+        when = _clock_seconds(stamp) if stamp else None
+        if when is None:
+            continue
+        content = " ".join("".join(element.itertext()).split())
+        if content:
+            lines.append(LyricLine(when, content))
+
+    if not lines:
+        return None
+    lines.sort(key=lambda line: line.time or 0.0)
+    return Lyrics(lines, True)
+
+
 def _embedded_lyrics(track: Track) -> str:
     try:
         audio = mutagen.File(track.path, easy=False)
@@ -269,17 +364,353 @@ def _sidecar_paths(track: Track) -> tuple[Path, ...]:
     )
 
 
-class LyricsService:
-    """Resolve synced lyrics from a sidecar or the track's own tags.
+# ----------------------------------------------------------------------
+# Online providers
+# ----------------------------------------------------------------------
+def _http_get(url: str, timeout: float) -> tuple[bytes, str]:
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": _USER_AGENT,
+            "Accept": "application/json, text/html;q=0.9, */*;q=0.8",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        body = response.read(_MAX_RESPONSE_BYTES)
+        charset = response.headers.get_content_charset() or "utf-8"
+    return body, charset
 
-    The cache is keyed by path and modification time so editing a ``.lrc``
-    beside a playing file is picked up without an app restart.
+
+def _fetch_json(url: str, timeout: float) -> object:
+    body, _charset = _http_get(url, timeout)
+    return json.loads(body.decode("utf-8", "replace"))
+
+
+def _fetch_text(url: str, timeout: float) -> str:
+    body, charset = _http_get(url, timeout)
+    for encoding in (charset, "utf-8", "latin-1"):
+        try:
+            return body.decode(encoding)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return body.decode("utf-8", "replace")
+
+
+def _normalise(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text or "").lower()
+    text = re.sub(r"[\(\[\{].*?[\)\]\}]", " ", text)
+    text = re.sub(r"\b(feat|ft|featuring|remaster(?:ed)?|version|edit)\b.*$", " ", text)
+    text = re.sub(r"[^\w\s]", " ", text, flags=re.UNICODE)
+    return " ".join(text.split())
+
+
+def _similarity(left: str, right: str) -> float:
+    left, right = _normalise(left), _normalise(right)
+    if not left or not right:
+        return 0.0
+    if left == right:
+        return 1.0
+    if left in right or right in left:
+        return max(0.92, SequenceMatcher(None, left, right).ratio())
+    return SequenceMatcher(None, left, right).ratio()
+
+
+def _score(
+    track: Track,
+    title: object,
+    artist: object,
+    duration: object,
+) -> tuple[float, float]:
+    title_score = _similarity(track.title, str(title or ""))
+    artist_score = max(
+        _similarity(track.artist_name, str(artist or "")),
+        _similarity(track.album_artist or "", str(artist or "")),
+    )
+    if not track.artist_name:
+        artist_score = 0.6
+    duration_score = 1.0
+    try:
+        candidate_duration = float(duration)  # type: ignore[arg-type]
+        if candidate_duration > 0 and track.duration > 0:
+            duration_score = max(0.0, 1.0 - abs(candidate_duration - track.duration) / 15.0)
+    except (TypeError, ValueError):
+        duration_score = 0.6
+    total = title_score * 0.60 + artist_score * 0.30 + duration_score * 0.10
+    return total, title_score
+
+
+def _pick_candidate(
+    track: Track,
+    candidates: list[tuple[object, object, object, object]],
+) -> object | None:
+    """Return the payload whose title/artist/duration best matches *track*."""
+    best: tuple[float, object] | None = None
+    for title, artist, duration, payload in candidates:
+        score, title_score = _score(track, title, artist, duration)
+        if title_score < 0.45:
+            continue
+        if best is None or score > best[0]:
+            best = (score, payload)
+    if best is None or best[0] < 0.52:
+        return None
+    return best[1]
+
+
+def _fetch_lrclib(track: Track, timeout: float) -> Lyrics | None:
+    query = urllib.parse.urlencode(
+        {"track_name": track.title, "artist_name": track.artist_name}
+    )
+    payload = _fetch_json(f"https://lrclib.net/api/search?{query}", timeout)
+    if not isinstance(payload, list):
+        return None
+    candidates = [
+        (item.get("trackName"), item.get("artistName"), item.get("duration"), item)
+        for item in payload
+        if isinstance(item, dict)
+    ]
+    hit = _pick_candidate(track, candidates)
+    if not isinstance(hit, dict):
+        return None
+    return _text_to_lyrics(str(hit.get("syncedLyrics") or hit.get("plainLyrics") or ""))
+
+
+def _fetch_lrcred(track: Track, timeout: float) -> Lyrics | None:
+    query = urllib.parse.urlencode({"q": f"{track.title} {track.artist_name}".strip()})
+    payload = _fetch_json(f"https://lrc.red/search.json?{query}", timeout)
+    hits = payload.get("hits") if isinstance(payload, dict) else None
+    if not isinstance(hits, list):
+        return None
+    candidates = [
+        (hit.get("title"), hit.get("artist"), hit.get("duration"), hit)
+        for hit in hits
+        if isinstance(hit, dict) and hit.get("isrc")
+    ]
+    best = _pick_candidate(track, candidates)
+    if not isinstance(best, dict):
+        return None
+    isrc = urllib.parse.quote(str(best["isrc"]), safe="")
+    try:
+        text = _fetch_text(f"https://lrc.red/s/{isrc}.lrc", timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code not in {403, 404}:
+            raise
+        text = ""
+    if text.strip():
+        lyrics = _text_to_lyrics(text)
+        if lyrics is not None:
+            return lyrics
+    try:
+        ttml = _fetch_text(f"https://lrc.red/s/{isrc}.ttml", timeout)
+    except urllib.error.HTTPError:
+        return None
+    return _parse_ttml(ttml)
+
+
+def _is_cjk(character: str) -> bool:
+    code = ord(character)
+    return (
+        0x3040 <= code <= 0x30FF  # kana
+        or 0x3400 <= code <= 0x9FFF  # CJK ideographs
+        or 0xF900 <= code <= 0xFAFF
+        or 0xFF66 <= code <= 0xFF9F  # half-width kana
+    )
+
+
+def _join_word_parts(parts: list[object]) -> str:
+    """Join word-timed parts without spaces inside CJK runs.
+
+    Zarz-LRC returns Apple's word spans as separate strings without whitespace.
+    Latin words need a space at the boundary; Japanese spans must stay glued.
+    """
+    result = ""
+    for part in parts:
+        piece = str(part)
+        if not piece:
+            continue
+        if (
+            result
+            and not result[-1].isspace()
+            and not piece[0].isspace()
+            and piece[0] not in ",.!?;:%)]}"
+            and not (_is_cjk(result[-1]) and _is_cjk(piece[0]))
+        ):
+            result += " "
+        result += piece
+    return " ".join(result.split())
+
+
+def _fetch_zarz(track: Track, timeout: float) -> Lyrics | None:
+    term = urllib.parse.quote(f"{track.title} {track.artist_name}".strip())
+    payload = _fetch_json(
+        f"https://itunes.apple.com/search?term={term}&entity=song&limit=15",
+        timeout,
+    )
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(results, list):
+        return None
+    candidates = [
+        (
+            item.get("trackName"),
+            item.get("artistName"),
+            (item.get("trackTimeMillis") or 0) / 1000.0,
+            item.get("trackId"),
+        )
+        for item in results
+        if isinstance(item, dict) and item.get("trackId")
+    ]
+    track_id = _pick_candidate(track, candidates)
+    if track_id is None:
+        return None
+    raw = _fetch_json(
+        f"https://api.zarz.moe/apple-music/lyrics?id={int(track_id)}&v=1",
+        timeout,
+    )
+    content = raw.get("content") if isinstance(raw, dict) else None
+    if not isinstance(content, list):
+        return None
+
+    lines: list[LyricLine] = []
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        stamp = item.get("timestamp")
+        parts = item.get("text")
+        if isinstance(parts, str):
+            text = parts
+        elif isinstance(parts, list):
+            text = _join_word_parts(
+                [part.get("text", "") for part in parts if isinstance(part, dict)]
+            )
+        else:
+            continue
+        text = " ".join(text.split())
+        if not text:
+            continue
+        try:
+            when = float(stamp) / 1000.0
+        except (TypeError, ValueError):
+            when = 0.0
+        lines.append(LyricLine(when, text))
+
+    if not lines:
+        return None
+    lines.sort(key=lambda line: line.time or 0.0)
+    return Lyrics(lines, True)
+
+
+def _fetch_lyricsplus(track: Track, timeout: float) -> Lyrics | None:
+    query = urllib.parse.urlencode(
+        {
+            "title": track.title,
+            "artist": track.artist_name,
+            "duration": int(track.duration),
+        }
+    )
+    payload: object | None = None
+    last_error: Exception | None = None
+    for endpoint in (
+        "https://lyricsplus.prjktla.my.id/v2/lyrics/get",
+        "https://lyricsplus.binimum.org/v2/lyrics/get",
+    ):
+        try:
+            payload = _fetch_json(f"{endpoint}?{query}", timeout)
+            break
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            last_error = exc
+    if payload is None:
+        if last_error is not None:
+            raise last_error
+        return None
+    entries = payload.get("lyrics") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        return None
+
+    lines: list[LyricLine] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        text = entry.get("text")
+        if not text and isinstance(entry.get("syllabus"), list):
+            text = "".join(
+                str(part.get("text", ""))
+                for part in entry["syllabus"]
+                if isinstance(part, dict)
+            )
+        text = " ".join(str(text or "").split())
+        if not text:
+            continue
+        try:
+            when = float(entry.get("time")) / 1000.0
+        except (TypeError, ValueError):
+            when = None
+        lines.append(LyricLine(when, text))
+
+    if not lines:
+        return None
+    if any(line.time is not None for line in lines):
+        lines.sort(key=lambda line: line.time or 0.0)
+        return Lyrics(lines, True)
+    return Lyrics(lines, False)
+
+
+def _fetch_betterlyrics(track: Track, timeout: float) -> Lyrics | None:
+    query = urllib.parse.urlencode(
+        {
+            "s": track.title,
+            "a": track.artist_name,
+            "d": int(track.duration),
+        }
+    )
+    payload = _fetch_json(f"https://lyrics-api.boidu.dev/getLyrics?{query}", timeout)
+    if not isinstance(payload, dict):
+        return None
+    ttml = payload.get("ttml")
+    if isinstance(ttml, str) and ttml.strip():
+        lyrics = _parse_ttml(ttml)
+        if lyrics is not None:
+            return lyrics
+    lrc = payload.get("lrc") or payload.get("lyrics")
+    if isinstance(lrc, str):
+        return _text_to_lyrics(lrc)
+    return None
+
+
+_FETCHERS: dict[str, Callable[[Track, float], Lyrics | None]] = {
+    "lrcred": _fetch_lrcred,
+    "zarz": _fetch_zarz,
+    "lyricsplus": _fetch_lyricsplus,
+    "betterlyrics": _fetch_betterlyrics,
+    "lrclib": _fetch_lrclib,
+}
+
+
+class LyricsService:
+    """Resolve lyrics from local files first, then from online providers.
+
+    Local lookups stay synchronous because they are cheap. Online searches run
+    on a worker thread and deliver their result through *on_result*, which the
+    caller must marshal back to the main loop (for example with
+    ``GLib.idle_add``).
     """
 
     _MAX_CACHE = 64
 
     def __init__(self) -> None:
         self._cache: dict[str, tuple[float, Lyrics | None]] = {}
+        self._online_cache: dict[str, tuple[float, Lyrics | None]] = {}
+        self._online_pending: dict[str, list[Callable[[Lyrics | None], None]]] = {}
+        self._online_lock = threading.Lock()
+
+    @staticmethod
+    def online_providers(config: object) -> list[str]:
+        """Return enabled provider keys from an ``AppConfig`` instance."""
+        if not getattr(config, "get_bool")("online_lyrics"):
+            return []
+        return [
+            provider.key
+            for provider in ONLINE_PROVIDERS
+            if getattr(config, "get_bool")(f"lyrics_provider_{provider.key}")
+        ]
 
     def get(self, track: Track | None) -> Lyrics | None:
         if track is None:
@@ -288,13 +719,101 @@ class LyricsService:
         modified = self._signature(track)
         cached = self._cache.get(track.path)
         if cached is not None and cached[0] == modified:
-            return cached[1]
+            if cached[1] is not None:
+                return cached[1]
+        else:
+            lyrics = self._load(track)
+            if len(self._cache) >= self._MAX_CACHE:
+                self._cache.clear()
+            self._cache[track.path] = (modified, lyrics)
+            if lyrics is not None:
+                return lyrics
 
-        lyrics = self._load(track)
-        if len(self._cache) >= self._MAX_CACHE:
-            self._cache.clear()
-        self._cache[track.path] = (modified, lyrics)
-        return lyrics
+        return self._cached_online(track.path)
+
+    def search_online(
+        self,
+        track: Track,
+        providers: list[str],
+        on_result: Callable[[Lyrics | None], None],
+    ) -> None:
+        """Fetch lyrics for *track* without blocking the UI thread."""
+        if not providers:
+            on_result(None)
+            return
+
+        key = track.path
+        cached = self._cached_online(key, allow_none=True)
+        if cached is not _MISSING:
+            on_result(cached)
+            return
+
+        with self._online_lock:
+            callbacks = self._online_pending.setdefault(key, [])
+            callbacks.append(on_result)
+            first = len(callbacks) == 1
+        if not first:
+            return
+
+        thread = threading.Thread(
+            target=self._search_worker,
+            args=(track, tuple(providers), key),
+            name="sonwav-lyrics",
+            daemon=True,
+        )
+        thread.start()
+
+    def _search_worker(self, track: Track, providers: tuple[str, ...], key: str) -> None:
+        deadline = time.monotonic() + _SEARCH_BUDGET
+        result: Lyrics | None = None
+
+        for provider in providers:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                break
+            fetcher = _FETCHERS.get(provider)
+            if fetcher is None:
+                continue
+            try:
+                result = fetcher(track, min(_PROVIDER_TIMEOUT, remaining))
+            except Exception as exc:
+                logger.debug("Lyrics provider %s failed: %s", provider, exc)
+                result = None
+            if result is not None and not result.is_empty:
+                break
+            result = None
+
+        with self._online_lock:
+            self._online_cache[key] = (time.monotonic(), result)
+            if len(self._online_cache) > _ONLINE_CACHE_MAX:
+                oldest = sorted(self._online_cache.items(), key=lambda item: item[1][0])
+                for old_key, _value in oldest[: len(self._online_cache) - _ONLINE_CACHE_MAX]:
+                    self._online_cache.pop(old_key, None)
+            callbacks = self._online_pending.pop(key, [])
+
+        for callback in callbacks:
+            try:
+                callback(result)
+            except Exception:
+                logger.exception("Online lyrics callback failed")
+
+    def _cached_online(
+        self,
+        key: str,
+        *,
+        allow_none: bool = False,
+    ) -> Lyrics | None:
+        with self._online_lock:
+            cached = self._online_cache.get(key)
+            if cached is None:
+                return _MISSING if allow_none else None
+            timestamp, lyrics = cached
+            if time.monotonic() - timestamp > _ONLINE_CACHE_TTL:
+                self._online_cache.pop(key, None)
+                return _MISSING if allow_none else None
+            if lyrics is None and not allow_none:
+                return None
+            return lyrics
 
     @staticmethod
     def _signature(track: Track) -> float:
@@ -331,3 +850,10 @@ class LyricsService:
         if not lines:
             return None
         return Lyrics(lines, synced)
+
+
+class _Missing:
+    pass
+
+
+_MISSING = _Missing()

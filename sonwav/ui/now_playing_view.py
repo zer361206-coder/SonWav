@@ -34,6 +34,7 @@ class NowPlayingView(Gtk.Box):
     def __init__(
         self,
         lyrics_service: LyricsService,
+        get_lyrics_providers: Callable[[], list[str]],
         on_prev: Callable[[], None],
         on_play_pause: Callable[[], None],
         on_next: Callable[[], None],
@@ -48,6 +49,8 @@ class NowPlayingView(Gtk.Box):
         self.add_css_class("npv")
 
         self._lyrics_service = lyrics_service
+        self._get_lyrics_providers = get_lyrics_providers
+        self._lyrics_generation = 0
         self._on_seek = on_seek
         self._on_volume = on_volume
         self._lyrics = None
@@ -360,6 +363,10 @@ class NowPlayingView(Gtk.Box):
     # Public API
     # ------------------------------------------------------------------
     def set_track(self, track: Track | None) -> None:
+        # A late network result must never overwrite a newer track's lyrics.
+        self._lyrics_generation += 1
+        generation = self._lyrics_generation
+
         if track is None:
             self.title_label.set_text("Not Playing")
             self.artist_label.set_text("Select a track")
@@ -377,7 +384,28 @@ class NowPlayingView(Gtk.Box):
             self.cover.set_from_file(track.cover_path)
         else:
             self.cover.set_icon("audio-x-generic-symbolic")
-        self._render_lyrics(self._lyrics_service.get(track))
+
+        lyrics = self._lyrics_service.get(track)
+        if lyrics is not None:
+            self._render_lyrics(lyrics)
+            return
+
+        providers = self._get_lyrics_providers()
+        if not providers:
+            self._render_lyrics(None)
+            return
+
+        self._render_lyrics(None, searching=True)
+        self._lyrics_service.search_online(
+            track,
+            providers,
+            lambda result: GLib.idle_add(self._apply_online_lyrics, generation, result),
+        )
+
+    def _apply_online_lyrics(self, generation: int, lyrics: Lyrics | None) -> bool:
+        if generation == self._lyrics_generation:
+            self._render_lyrics(lyrics)
+        return GLib.SOURCE_REMOVE
 
     def set_state(self, state: PlaybackState) -> None:
         self._state = state
@@ -446,7 +474,7 @@ class NowPlayingView(Gtk.Box):
     # ------------------------------------------------------------------
     # Lyrics rendering
     # ------------------------------------------------------------------
-    def _render_lyrics(self, lyrics: Lyrics | None) -> None:
+    def _render_lyrics(self, lyrics: Lyrics | None, searching: bool = False) -> None:
         while child := self.lyrics_box.get_first_child():
             self.lyrics_box.remove(child)
         self._lyrics = lyrics
@@ -460,7 +488,7 @@ class NowPlayingView(Gtk.Box):
 
         if lyrics is None or lyrics.is_empty:
             empty = Gtk.Label(
-                label="No lyrics for this track.",
+                label="Searching online lyrics…" if searching else "No lyrics for this track.",
                 xalign=0.5,
                 wrap=True,
             )
@@ -468,7 +496,11 @@ class NowPlayingView(Gtk.Box):
             empty.add_css_class("npv-lyrics-empty")
             self.lyrics_box.append(empty)
             hint = Gtk.Label(
-                label="Add a matching .lrc file next to the audio file, or embed lyrics in the track's tags.",
+                label=(
+                    "Checking lrc.red, Zarz-LRC, LyricsPlus, BetterLyrics and LRCLIB."
+                    if searching
+                    else "Add a matching .lrc file next to the audio file, or embed lyrics in the track's tags."
+                ),
                 xalign=0.5,
                 wrap=True,
             )

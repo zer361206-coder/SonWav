@@ -16,6 +16,7 @@ mkdir -p "$ROOT/DEBIAN" \
          "$ROOT/usr/bin" \
          "$ROOT/usr/share/sonwav" \
          "$ROOT/usr/share/applications" \
+         "$ROOT/usr/share/icons/hicolor/512x512/apps" \
          "$ROOT/usr/share/doc/sonwav"
 
 cat > "$ROOT/DEBIAN/control" <<EOF
@@ -41,6 +42,9 @@ set -e
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
 fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
 EOF
 cat > "$ROOT/DEBIAN/postrm" <<'EOF'
 #!/bin/sh
@@ -48,12 +52,16 @@ set -e
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
 fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
 EOF
 chmod 755 "$ROOT/DEBIAN/postinst" "$ROOT/DEBIAN/postrm"
 
 cp "$PROJECT_DIR/main.py" "$ROOT/usr/share/sonwav/main.py"
 cp "$PROJECT_DIR/README.md" "$ROOT/usr/share/doc/sonwav/README.md"
-cp "$PROJECT_DIR/sonwav.desktop" "$ROOT/usr/share/applications/sonwav.desktop"
+cp "$PROJECT_DIR/sonwav.desktop" "$ROOT/usr/share/applications/io.github.sonwav.Player.desktop"
+cp "$PROJECT_DIR/sonwav/assets/sonwav.png" "$ROOT/usr/share/icons/hicolor/512x512/apps/io.github.sonwav.Player.png"
 cp "$PROJECT_DIR/packaging/sonwav" "$ROOT/usr/bin/sonwav"
 chmod 755 "$ROOT/usr/bin/sonwav"
 

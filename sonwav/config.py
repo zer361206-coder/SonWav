@@ -19,6 +19,13 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "theme": "system",
     "auto_scan_on_startup": "0",
     "close_behavior": "stop",
+    "crossfade_seconds": "1.0",
+    "online_lyrics": "1",
+    "lyrics_provider_lrcred": "1",
+    "lyrics_provider_zarz": "1",
+    "lyrics_provider_lyricsplus": "1",
+    "lyrics_provider_betterlyrics": "1",
+    "lyrics_provider_lrclib": "1",
 }
 
 
