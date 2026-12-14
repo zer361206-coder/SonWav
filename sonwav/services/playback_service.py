@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 _CROSSFADE_MIN = 1.0
 _CROSSFADE_MAX = 5.0
 _RAMP_INTERVAL_MS = 50
+_POSITION_POLL_MS = 250
 _PREROLL_GRACE_MS = 1500
 
 
@@ -78,7 +79,7 @@ class PlaybackService:
         self._transition_elapsed = 0
         self._fade_duration = 1.0
         self._transition_source: int | None = None
-        self._transition_from_index: int | None = None
+        self._transition_from_queue: int | None = None
         self._transition_attempted = False
 
         self.on_state_changed: Callable[[PlaybackState], None] | None = None
@@ -281,11 +282,11 @@ class PlaybackService:
         if not next_path.exists():
             logger.warning("Crossfade skipped; next file is missing: %s", next_path)
             return
+        previous_queue = self.queue_service.get_current_index()
         next_track = self.queue_service.set_current_index(idx)
         if next_track is None:
             return
 
-        old_index = self._active
         new_index = self._inactive
         new_player = self._players[new_index]
         new_player.set_property("uri", next_path.as_uri())
@@ -293,7 +294,8 @@ class PlaybackService:
         result = new_player.set_state(Gst.State.PLAYING)
         if result == Gst.StateChangeReturn.FAILURE:
             logger.warning("Crossfade could not start %s", next_path.name)
-            self.queue_service.set_current_index(old_index)
+            if previous_queue >= 0:
+                self.queue_service.set_current_index(previous_queue)
             return
 
         self._loaded[new_index] = True
@@ -301,7 +303,7 @@ class PlaybackService:
         self._transition_waiting = True
         self._transition_progress = 0.0
         self._transition_elapsed = 0
-        self._transition_from_index = old_index
+        self._transition_from_queue = previous_queue
         self._fade_duration = max(0.5, min(self._crossfade, duration / 2.0))
 
         if self.on_track_changed:
@@ -349,7 +351,7 @@ class PlaybackService:
         self._transition_elapsed = 0
         self._fade_duration = self._crossfade
         self._transition_source = None
-        self._transition_from_index = None
+        self._transition_from_queue = None
         self._transition_attempted = False
         self._players[new_index].set_property("volume", self._volume)
         self._set_state(PlaybackState.PLAYING)
@@ -369,11 +371,13 @@ class PlaybackService:
         self._transition_progress = 0.0
         self._transition_elapsed = 0
         self._transition_attempted = False
-        old_index = self._transition_from_index
-        self._transition_from_index = None
+        previous_queue = self._transition_from_queue
+        self._transition_from_queue = None
         self._players[self._active].set_property("volume", self._volume)
-        if old_index is not None:
-            self.queue_service.set_current_index(old_index)
+        # Only an aborted incoming track rewinds the queue. A user skip or an
+        # explicit play keeps the queue at the track that was selected.
+        if notify and previous_queue is not None and previous_queue >= 0:
+            self.queue_service.set_current_index(previous_queue)
         if notify and self.on_track_changed:
             self.on_track_changed(self.queue_service.get_current_track())
 
@@ -394,7 +398,9 @@ class PlaybackService:
 
     def _start_position_timer(self) -> None:
         if self._position_timer_id is None:
-            self._position_timer_id = GLib.timeout_add(250, self._poll_position)
+            self._position_timer_id = GLib.timeout_add(
+                _POSITION_POLL_MS, self._poll_position
+            )
 
     def _stop_position_timer(self) -> None:
         if self._position_timer_id is not None:
@@ -412,7 +418,7 @@ class PlaybackService:
             and not self._transition_attempted
             and dur > 0
             and pos > 0
-            and dur - pos <= self._crossfade
+            and dur - pos <= self._crossfade + _POSITION_POLL_MS / 1000.0
         ):
             self._start_transition(dur)
 
