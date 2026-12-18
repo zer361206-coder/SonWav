@@ -53,15 +53,19 @@ class NowPlayingView(Gtk.Box):
         self._lyrics_generation = 0
         self._on_seek = on_seek
         self._on_volume = on_volume
+        self._on_shuffle_toggle = on_shuffle_toggle
         self._lyrics = None
         self._synced_times: list[float] = []
-        self._line_labels: list[Gtk.Label] = []
+        self._line_labels: list[Gtk.Box] = []
+        self._translit_labels: list[Gtk.Label] = []
+        self._has_transliteration = False
         self._active_line = -1
         self._last_position = 0.0
         self._scroll_source: int | None = None
         self._pending_line = -1
         self._updating_seek = False
         self._updating_volume = False
+        self._updating_shuffle = False
         self._state = PlaybackState.STOPPED
         self._compact = False
 
@@ -211,9 +215,31 @@ class NowPlayingView(Gtk.Box):
         column.set_hexpand(True)
         column.set_vexpand(True)
 
+        # An Overlay keeps "Lyrics" centred on the whole column. A plain Box
+        # would centre it only in the space left of the toggle button, which
+        # visibly pushed the heading toward the left edge.
+        lyrics_header = Gtk.Overlay()
+        lyrics_header.add_css_class("npv-lyrics-header")
         heading = Gtk.Label(label="Lyrics", xalign=0.5)
         heading.add_css_class("npv-section")
-        column.append(heading)
+        heading.set_hexpand(True)
+        heading.set_halign(Gtk.Align.CENTER)
+        lyrics_header.set_child(heading)
+
+        self.translit_btn = Gtk.ToggleButton(label="Transliteration")
+        self.translit_btn.set_active(True)
+        self.translit_btn.set_tooltip_text("Show transliteration under each line")
+        self.translit_btn.add_css_class("flat")
+        self.translit_btn.add_css_class("npv-translit-toggle")
+        self.translit_btn.set_valign(Gtk.Align.CENTER)
+        self.translit_btn.connect("toggled", self._on_translit_toggled)
+        toggle_slot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        toggle_slot.add_css_class("npv-translit-slot")
+        toggle_slot.set_halign(Gtk.Align.END)
+        toggle_slot.set_valign(Gtk.Align.CENTER)
+        toggle_slot.append(self.translit_btn)
+        lyrics_header.add_overlay(toggle_slot)
+        column.append(lyrics_header)
 
         self.lyrics_scroller = Gtk.ScrolledWindow()
         self.lyrics_scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -227,25 +253,6 @@ class NowPlayingView(Gtk.Box):
         self.lyrics_scroller.set_child(self.lyrics_box)
         column.append(self.lyrics_scroller)
 
-        # A single, reusable panel shows the current line's romaji and
-        # translation. Reusing the labels keeps line changes allocation-free.
-        self.aux_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        self.aux_panel.add_css_class("npv-aux")
-        self.aux_panel.set_visible(False)
-
-        self.aux_romaji = Gtk.Label(label="", xalign=0.5, wrap=True)
-        self.aux_romaji.set_justify(Gtk.Justification.CENTER)
-        self.aux_romaji.set_max_width_chars(72)
-        self.aux_romaji.add_css_class("npv-aux-romaji")
-
-        self.aux_translation = Gtk.Label(label="", xalign=0.5, wrap=True)
-        self.aux_translation.set_justify(Gtk.Justification.CENTER)
-        self.aux_translation.set_max_width_chars(72)
-        self.aux_translation.add_css_class("npv-aux-translation")
-
-        self.aux_panel.append(self.aux_romaji)
-        self.aux_panel.append(self.aux_translation)
-        column.append(self.aux_panel)
         return column
 
     def _build_controls(
@@ -292,7 +299,7 @@ class NowPlayingView(Gtk.Box):
         self.shuffle_btn.set_icon_name("media-playlist-shuffle-symbolic")
         self.shuffle_btn.set_tooltip_text("Shuffle")
         self.shuffle_btn.add_css_class("npv-transport-btn")
-        self.shuffle_btn.connect("toggled", lambda b: on_shuffle_toggle(b.get_active()))
+        self.shuffle_btn.connect("toggled", self._on_shuffle_toggled)
         row.append(self.shuffle_btn)
 
         prev_btn = Gtk.Button.new_from_icon_name("media-skip-backward-symbolic")
@@ -358,6 +365,11 @@ class NowPlayingView(Gtk.Box):
     def _on_volume_changed(self, scale: Gtk.Scale) -> None:
         if not self._updating_volume:
             self._on_volume(scale.get_value())
+
+    def _on_shuffle_toggled(self, button: Gtk.ToggleButton) -> None:
+        if self._updating_shuffle:
+            return
+        self._on_shuffle_toggle(button.get_active())
 
     # ------------------------------------------------------------------
     # Public API
@@ -458,8 +470,21 @@ class NowPlayingView(Gtk.Box):
             self.repeat_btn.add_css_class("accent")
 
     def set_shuffle(self, enabled: bool) -> None:
-        if self.shuffle_btn.get_active() != enabled:
+        self._updating_shuffle = True
+        try:
             self.shuffle_btn.set_active(enabled)
+        finally:
+            self._updating_shuffle = False
+        # Use the same accent class as the active Repeat button so Shuffle
+        # follows the system/application accent colour in both the mini bar
+        # and the full-screen view.
+        if enabled:
+            self.shuffle_btn.add_css_class("accent")
+        else:
+            self.shuffle_btn.remove_css_class("accent")
+        self.shuffle_btn.set_tooltip_text(
+            "Shuffle: On" if enabled else "Shuffle: Off"
+        )
 
     def set_compact_height(self, compact: bool) -> None:
         """Drop the large artwork on short windows so lyrics and controls fit."""
@@ -479,14 +504,14 @@ class NowPlayingView(Gtk.Box):
             self.lyrics_box.remove(child)
         self._lyrics = lyrics
         self._line_labels = []
+        self._translit_labels = []
+        self._has_transliteration = False
         self._synced_times = []
         self._active_line = -1
         self._last_position = 0.0
-        self.aux_panel.set_visible(False)
-        self.aux_romaji.set_text("")
-        self.aux_translation.set_text("")
 
         if lyrics is None or lyrics.is_empty:
+            self._sync_translit_toggle()
             empty = Gtk.Label(
                 label="Searching online lyrics…" if searching else "No lyrics for this track.",
                 xalign=0.5,
@@ -509,20 +534,74 @@ class NowPlayingView(Gtk.Box):
             self.lyrics_box.append(hint)
             return
 
+        self._has_transliteration = any(
+            (line.transliteration or "").strip() for line in lyrics.lines
+        )
+        show_translit = self.translit_btn.get_active()
+
         for line in lyrics.lines:
-            label = Gtk.Label(label=line.text, xalign=0.5)
-            label.set_wrap(True)
-            label.set_justify(Gtk.Justification.CENTER)
-            label.add_css_class("npv-line")
+            # One timestamp is one block: the original line and its
+            # transliteration move, highlight and auto-scroll together.
+            block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            block.add_css_class("npv-line-block")
+            original = Gtk.Label(label=line.text, xalign=0.5)
+            original.set_wrap(True)
+            original.set_justify(Gtk.Justification.CENTER)
+            original.add_css_class("npv-line")
             if not lyrics.synced:
-                label.add_css_class("npv-line-plain")
-            self.lyrics_box.append(label)
+                original.add_css_class("npv-line-plain")
+            block.append(original)
+
+            # x-romaji tags are a fallback when automatic transliteration
+            # could not be produced for the line.
+            transliteration = (line.transliteration or line.romaji or "").strip()
+            if transliteration:
+                translit_label = Gtk.Label(label=transliteration, xalign=0.5)
+                translit_label.set_wrap(True)
+                translit_label.set_justify(Gtk.Justification.CENTER)
+                translit_label.add_css_class("npv-transliteration")
+                translit_label.set_visible(show_translit)
+                block.append(translit_label)
+                self._translit_labels.append(translit_label)
+
+            # English translation belongs to the same timestamp block, right
+            # below romaji / pinyin / romaja, instead of a separate footer.
+            translation = (line.translation or "").strip()
+            if translation:
+                translation_label = Gtk.Label(label=translation, xalign=0.5)
+                translation_label.set_wrap(True)
+                translation_label.set_justify(Gtk.Justification.CENTER)
+                translation_label.add_css_class("npv-translation")
+                block.append(translation_label)
+
+            self.lyrics_box.append(block)
             if lyrics.synced:
-                self._line_labels.append(label)
+                self._line_labels.append(block)
                 self._synced_times.append(line.time or 0.0)
 
+        self._sync_translit_toggle()
         if lyrics.synced:
             self._set_active_line(self._line_for_time(0.0))
+
+    def _on_translit_toggled(self, button: Gtk.ToggleButton) -> None:
+        visible = button.get_active()
+        for label in self._translit_labels:
+            label.set_visible(visible)
+        self._sync_translit_toggle()
+
+    def _sync_translit_toggle(self) -> None:
+        available = self._has_transliteration and self._translit_labels != []
+        # The button stays clickable even without CJK text: it is a display
+        # preference that also applies to the next track. Only the tooltip
+        # explains that this particular track has no transliteration.
+        if available and self.translit_btn.get_active():
+            self.translit_btn.set_tooltip_text("Hide transliteration under lyrics")
+        elif available:
+            self.translit_btn.set_tooltip_text("Show transliteration under each line")
+        else:
+            self.translit_btn.set_tooltip_text(
+                "No transliteration for this track — preference applies to other tracks"
+            )
 
     def _line_for_time(self, position: float) -> int:
         if not self._synced_times:
@@ -540,29 +619,7 @@ class NowPlayingView(Gtk.Box):
             # The whole line is the sync unit: the active line is emphasised
             # once, instead of bolding individual words from enhanced LRC.
             self._line_labels[index].add_css_class("active")
-            self._update_aux(index)
             self._queue_scroll(index)
-        else:
-            self.aux_panel.set_visible(False)
-
-    def _update_aux(self, index: int) -> None:
-        """Swap in the current line's romaji / translation, if available."""
-        if self._lyrics is None or not 0 <= index < len(self._lyrics.lines):
-            self.aux_panel.set_visible(False)
-            return
-        line = self._lyrics.lines[index]
-        romaji = (line.romaji or "").strip()
-        translation = (line.translation or "").strip()
-        if not romaji and not translation:
-            self.aux_panel.set_visible(False)
-            return
-
-        self.aux_romaji.set_text(romaji)
-        self.aux_romaji.set_visible(bool(romaji))
-        self.aux_translation.set_text(translation)
-        self.aux_translation.set_visible(bool(translation))
-        self.aux_panel.set_visible(True)
-        restart_animation(self.aux_panel, "aux-swap", delay_ms=0, remove_after_ms=280)
 
     def _queue_scroll(self, index: int) -> None:
         self._pending_line = index

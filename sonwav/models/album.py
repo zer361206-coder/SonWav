@@ -11,3 +11,5 @@ class Album:
     year: str
     cover_path: str | None
     track_count: int = 0
+    duration: float = 0.0
+    date_added: str = ""

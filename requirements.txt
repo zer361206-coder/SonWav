@@ -1,2 +1,7 @@
 mutagen>=1.47.0
 Pillow>=10.0.0
+# Optional CJK transliteration dependencies; a pure-Python copy is bundled in
+# sonwav/vendor for the .deb package so offline installs need no extra wheels.
+pykakasi>=2.3.0
+pypinyin>=0.55.0
+korean-romanizer>=0.28.0

@@ -4,8 +4,9 @@ from typing import Callable
 
 import gi
 
+gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gio, GLib, GObject, Gtk, Pango
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango
 
 from sonwav.models import Track
 from sonwav.ui.animations import restart_animation
@@ -32,6 +33,7 @@ class TrackRow(Gtk.Box):
         on_play: Callable[["TrackRow"], None],
         on_enqueue: Callable[["TrackRow"], None],
         on_add_to_playlist: Callable[["TrackRow"], None],
+        on_selection_toggled: Callable[["TrackRow", bool], None] | None = None,
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.HORIZONTAL)
         self.add_css_class("track-row")
@@ -41,6 +43,9 @@ class TrackRow(Gtk.Box):
         self._on_play = on_play
         self._on_enqueue = on_enqueue
         self._on_add_to_playlist = on_add_to_playlist
+        self._on_selection_toggled = on_selection_toggled
+        self._selected = False
+        self._updating_selection = False
 
         content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         content.set_margin_top(7)
@@ -48,6 +53,14 @@ class TrackRow(Gtk.Box):
         content.set_margin_start(10)
         content.set_margin_end(10)
         self.append(content)
+
+        self.select_check = Gtk.CheckButton()
+        self.select_check.add_css_class("track-check")
+        self.select_check.set_tooltip_text("Select track")
+        self.select_check.set_valign(Gtk.Align.CENTER)
+        self.select_check.set_visible(False)
+        self.select_check.connect("toggled", self._on_check_toggled)
+        content.append(self.select_check)
 
         self.indicator = PlaybackIndicator()
         self.indicator.set_size_request(_INDICATOR_WIDTH, -1)
@@ -109,8 +122,45 @@ class TrackRow(Gtk.Box):
 
     def unbind(self) -> None:
         self.track = None
+        self._selected = False
+        self._updating_selection = True
+        self.select_check.set_active(False)
+        self._updating_selection = False
+        self.remove_css_class("selected")
         self.remove_css_class("now-playing")
         self.indicator.set_state(False, False)
+
+    def set_selection_mode(self, enabled: bool) -> None:
+        self.select_check.set_visible(enabled)
+        if enabled:
+            self.add_css_class("selection-mode")
+        else:
+            self.remove_css_class("selection-mode")
+
+    def set_selected(self, selected: bool) -> None:
+        self._selected = bool(selected)
+        if self.select_check.get_active() != self._selected:
+            self._updating_selection = True
+            self.select_check.set_active(self._selected)
+            self._updating_selection = False
+        if self._selected:
+            self.add_css_class("selected")
+        else:
+            self.remove_css_class("selected")
+
+    def is_selected(self) -> bool:
+        return self._selected
+
+    def _on_check_toggled(self, check: Gtk.CheckButton) -> None:
+        if self._updating_selection:
+            return
+        self._selected = check.get_active()
+        if self._selected:
+            self.add_css_class("selected")
+        else:
+            self.remove_css_class("selected")
+        if self._on_selection_toggled is not None:
+            self._on_selection_toggled(self, self._selected)
 
     def set_now_playing(self, track_id: int | None, playing: bool) -> None:
         is_current = self.track is not None and self.track.id == track_id
@@ -130,6 +180,7 @@ class TrackListView(Gtk.Box):
         on_add_to_playlist: Callable[[Track], None],
         on_refresh: Callable[[], None],
         on_filter_changed: Callable[[str, str], None],
+        on_add_selected_to_playlist: Callable[[list[Track]], None] | None = None,
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.add_css_class("browser-page")
@@ -143,15 +194,21 @@ class TrackListView(Gtk.Box):
         self._on_add_to_playlist = on_add_to_playlist
         self._on_refresh = on_refresh
         self._on_filter_changed = on_filter_changed
+        self._on_add_selected_to_playlist = on_add_selected_to_playlist
 
         self._tracks: list[Track] = []
         self._current_track_id: int | None = None
         self._playing = False
         self._bound_rows: set[TrackRow] = set()
         self._load_token = 0
+        self._selection_mode = False
+        self._selected_ids: set[int] = set()
+        self._selection_anchor_index: int | None = None
+        self._pending_click_shift = False
 
         self.toolbar = self._build_toolbar()
         self.append(self.toolbar)
+        self.append(self._build_selection_bar())
         self.append(self._build_summary())
         self.append(self._build_scan_banner())
         self.append(self._build_list())
@@ -175,6 +232,13 @@ class TrackListView(Gtk.Box):
         self.sort_dropdown.connect("notify::selected", lambda _d, _p: self._emit_filters())
         toolbar.append(self.sort_dropdown)
 
+        self.select_btn = Gtk.ToggleButton(label="Select")
+        self.select_btn.set_tooltip_text("Select multiple tracks")
+        self.select_btn.add_css_class("flat")
+        self.select_btn.add_css_class("select-toggle")
+        self.select_btn.connect("toggled", self._on_select_mode_toggled)
+        toolbar.append(self.select_btn)
+
         self.refresh_btn = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
         self.refresh_btn.set_tooltip_text("Rescan library")
         self.refresh_btn.add_css_class("suggested-action")
@@ -182,6 +246,37 @@ class TrackListView(Gtk.Box):
         toolbar.append(self.refresh_btn)
 
         return toolbar
+
+    def _build_selection_bar(self) -> Gtk.Widget:
+        self.selection_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.selection_bar.add_css_class("selection-bar")
+        self.selection_bar.set_visible(False)
+
+        self.selection_count_label = Gtk.Label(label="0 selected", xalign=0.0)
+        self.selection_count_label.set_hexpand(True)
+        self.selection_count_label.add_css_class("numeric")
+        self.selection_bar.append(self.selection_count_label)
+
+        self.select_all_btn = Gtk.Button(label="Select All")
+        self.select_all_btn.add_css_class("flat")
+        self.select_all_btn.set_tooltip_text("Select every track currently shown")
+        self.select_all_btn.connect("clicked", lambda _b: self.select_all_displayed())
+        self.selection_bar.append(self.select_all_btn)
+
+        self.deselect_all_btn = Gtk.Button(label="Deselect All")
+        self.deselect_all_btn.add_css_class("flat")
+        self.deselect_all_btn.set_tooltip_text("Clear the current selection")
+        self.deselect_all_btn.connect("clicked", lambda _b: self.deselect_all_displayed())
+        self.selection_bar.append(self.deselect_all_btn)
+
+        self.add_to_playlist_btn = Gtk.Button(label="Add to Playlist")
+        self.add_to_playlist_btn.add_css_class("suggested-action")
+        self.add_to_playlist_btn.set_sensitive(False)
+        self.add_to_playlist_btn.connect(
+            "clicked", lambda _b: self._add_selected_to_playlist()
+        )
+        self.selection_bar.append(self.add_to_playlist_btn)
+        return self.selection_bar
 
     def _build_summary(self) -> Gtk.Widget:
         self.summary_label = Gtk.Label(label="No tracks", xalign=0.0)
@@ -204,7 +299,6 @@ class TrackListView(Gtk.Box):
         self.store = Gio.ListStore.new(TrackItem)
         self.selection = Gtk.SingleSelection.new(self.store)
         self.selection.set_autoselect(False)
-        self.selection.set_autoselect(False)
         self.selection.set_can_unselect(True)
 
         factory = Gtk.SignalListItemFactory()
@@ -217,6 +311,11 @@ class TrackListView(Gtk.Box):
         self.list_view.set_show_separators(False)
         self.list_view.set_single_click_activate(True)
         self.list_view.connect("activate", self._on_row_activated)
+        click_observer = Gtk.GestureClick()
+        click_observer.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        click_observer.connect("pressed", self._on_list_pointer_pressed)
+        click_observer.connect("released", self._on_list_pointer_released)
+        self.list_view.add_controller(click_observer)
 
         self.scroller = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
         self.scroller.set_child(self.list_view)
@@ -246,6 +345,7 @@ class TrackListView(Gtk.Box):
                 on_play=self._play_row,
                 on_enqueue=self._enqueue_row,
                 on_add_to_playlist=self._add_row_to_playlist,
+                on_selection_toggled=self._on_row_selection_toggled,
             )
         )
 
@@ -254,6 +354,8 @@ class TrackListView(Gtk.Box):
         obj = item.get_item()
         if isinstance(row, TrackRow) and isinstance(obj, TrackItem):
             row.bind(obj.track, item.get_position())
+            row.set_selection_mode(self._selection_mode)
+            row.set_selected(self._selection_mode and obj.track.id in self._selected_ids)
             row.set_now_playing(self._current_track_id, self._playing)
             self._bound_rows.add(row)
 
@@ -276,8 +378,115 @@ class TrackListView(Gtk.Box):
             self._on_add_to_playlist(row.track)
 
     def _on_row_activated(self, _view: Gtk.ListView, position: int) -> None:
-        if 0 <= position < len(self._tracks):
-            self._on_play_tracks(self._tracks, position)
+        if not 0 <= position < len(self._tracks):
+            return
+        if self._selection_mode:
+            shift = self._pending_click_shift
+            self._pending_click_shift = False
+            self._toggle_row_selection(position, shift)
+            return
+        self._on_play_tracks(self._tracks, position)
+
+    # ------------------------------------------------------------------
+    # Selection mode
+    # ------------------------------------------------------------------
+    def _on_list_pointer_pressed(
+        self,
+        gesture: Gtk.GestureClick,
+        _n_press: int,
+        _x: float,
+        _y: float,
+    ) -> None:
+        state = gesture.get_current_event_state()
+        self._pending_click_shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+
+    def _on_list_pointer_released(
+        self,
+        _gesture: Gtk.GestureClick,
+        _n_press: int,
+        _x: float,
+        _y: float,
+    ) -> None:
+        # Activation is emitted during the release event; clear the modifier
+        # hint on the next idle so later keyboard activations start fresh.
+        GLib.idle_add(self._clear_pending_click_shift)
+
+    def _clear_pending_click_shift(self) -> bool:
+        self._pending_click_shift = False
+        return GLib.SOURCE_REMOVE
+
+    def _on_select_mode_toggled(self, button: Gtk.ToggleButton) -> None:
+        self._set_selection_mode(button.get_active())
+
+    def _set_selection_mode(self, enabled: bool) -> None:
+        if enabled == self._selection_mode:
+            return
+        self._selection_mode = enabled
+        if not enabled:
+            self._selected_ids.clear()
+            self._selection_anchor_index = None
+        self.select_btn.set_tooltip_text(
+            "Exit selection mode" if enabled else "Select multiple tracks"
+        )
+        self.selection_bar.set_visible(enabled)
+        self.select_btn.set_sensitive(bool(self._tracks) or enabled)
+        for row in self._bound_rows:
+            row.set_selection_mode(enabled)
+            row.set_selected(
+                enabled
+                and row.track is not None
+                and row.track.id in self._selected_ids
+            )
+        self._update_selection_controls()
+
+    def _toggle_row_selection(self, position: int, shift: bool) -> None:
+        if not 0 <= position < len(self._tracks):
+            return
+        anchor = self._selection_anchor_index
+        if shift and anchor is not None and 0 <= anchor < len(self._tracks):
+            start, end = sorted((anchor, position))
+            for index in range(start, end + 1):
+                self._selected_ids.add(self._tracks[index].id)
+        else:
+            track_id = self._tracks[position].id
+            if track_id in self._selected_ids:
+                self._selected_ids.discard(track_id)
+            else:
+                self._selected_ids.add(track_id)
+            self._selection_anchor_index = position
+        self._sync_row_selection()
+        self._update_selection_controls()
+
+    def _on_row_selection_toggled(self, row: TrackRow, selected: bool) -> None:
+        if row.track is None:
+            return
+        if selected:
+            self._selected_ids.add(row.track.id)
+        else:
+            self._selected_ids.discard(row.track.id)
+        if 0 <= row.position < len(self._tracks):
+            self._selection_anchor_index = row.position
+        self._update_selection_controls()
+
+    def _sync_row_selection(self) -> None:
+        for row in self._bound_rows:
+            if row.track is not None:
+                row.set_selected(self._selection_mode and row.track.id in self._selected_ids)
+
+    def _update_selection_controls(self) -> None:
+        count = len(self.get_selected_tracks())
+        self.selection_count_label.set_text(
+            f"{count} track{'s' if count != 1 else ''} selected"
+        )
+        self.select_all_btn.set_sensitive(bool(self._tracks))
+        self.deselect_all_btn.set_sensitive(count > 0)
+        self.add_to_playlist_btn.set_sensitive(count > 0)
+
+    def _add_selected_to_playlist(self) -> None:
+        tracks = self.get_selected_tracks()
+        if not tracks or self._on_add_selected_to_playlist is None:
+            return
+        self._on_add_selected_to_playlist(tracks)
 
     # ------------------------------------------------------------------
     # Public API
@@ -286,6 +495,11 @@ class TrackListView(Gtk.Box):
 
     def set_tracks(self, tracks: list[Track]) -> None:
         self._tracks = tracks
+        # The displayed list changed (search/filter/rescan), so a selection
+        # from the previous list must not leak into the new result set.
+        self._selected_ids.clear()
+        self._selection_anchor_index = None
+        self._sync_row_selection()
         # Filling in chunks keeps search/filter changes responsive even when a
         # query returns hundreds of rows. A newer call cancels older fills.
         self._load_token += 1
@@ -297,6 +511,8 @@ class TrackListView(Gtk.Box):
         self.summary_label.set_text(
             "No tracks" if not tracks else f"{len(tracks)} track{'s' if len(tracks) != 1 else ''}"
         )
+        self.select_btn.set_sensitive(bool(tracks) or self._selection_mode)
+        self._update_selection_controls()
         if tracks:
             self._append_track_chunk(token, 0)
 
@@ -318,6 +534,36 @@ class TrackListView(Gtk.Box):
         self._playing = playing
         for row in self._bound_rows:
             row.set_now_playing(track_id, playing)
+
+    @property
+    def selection_mode(self) -> bool:
+        return self._selection_mode
+
+    def selected_track_ids(self) -> list[int]:
+        return [track.id for track in self._tracks if track.id in self._selected_ids]
+
+    def get_selected_tracks(self) -> list[Track]:
+        return [track for track in self._tracks if track.id in self._selected_ids]
+
+    def select_all_displayed(self) -> None:
+        if not self._selection_mode:
+            return
+        self._selected_ids = {track.id for track in self._tracks}
+        self._selection_anchor_index = 0 if self._tracks else None
+        self._sync_row_selection()
+        self._update_selection_controls()
+
+    def deselect_all_displayed(self) -> None:
+        self._selected_ids.clear()
+        self._selection_anchor_index = None
+        self._sync_row_selection()
+        self._update_selection_controls()
+
+    def exit_selection_mode(self) -> None:
+        if self.select_btn.get_active():
+            self.select_btn.set_active(False)
+        else:
+            self._set_selection_mode(False)
 
     def set_search_text(self, text: str) -> None:
         self.search_entry.set_text(text)

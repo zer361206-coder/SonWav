@@ -29,6 +29,7 @@ class TrackMetadata:
     bit_depth: int
     codec: str
     cover_path: str | None
+    compilation: bool
 
 
 def _first_str(tags: object, keys: tuple[str, ...]) -> str:
@@ -62,6 +63,16 @@ def _parse_track_number(raw: str) -> int | None:
         return num if num > 0 else None
     except ValueError:
         return None
+
+
+def _truthy(value: object) -> bool:
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value or "").strip().lower() in {"1", "true", "yes", "y"}
 
 
 def _extract_cover_bytes(audio: mutagen.FileType) -> tuple[bytes | None, str | None]:
@@ -134,11 +145,15 @@ class MetadataService:
             if not album:
                 album = "Unknown Album"
 
-            album_artist = (
-                _first_str(easy_tags, ("albumartist",))
-                or _first_str(raw_tags, ("TPE2", "aART", "WM/AlbumArtist"))
-                or artist
+            # Album Artist is the grouping key, so it must stay empty when the
+            # file has no such tag; the scanner resolves a safe fallback.
+            album_artist = _first_str(
+                easy_tags, ("albumartist", "album artist")
+            ) or _first_str(raw_tags, ("TPE2", "aART", "WM/AlbumArtist"))
+            compilation_value = _first_str(easy_tags, ("compilation",)) or _first_str(
+                raw_tags, ("TCMP", "cpil", "COMPILATION", "WM/IsCompilation")
             )
+            compilation = _truthy(compilation_value)
             genre = _first_str(easy_tags, ("genre",)) or _first_str(raw_tags, ("TCON", "\xa9gen", "WM/Genre"))
             year = _first_str(easy_tags, ("date", "year")) or _first_str(raw_tags, ("TDRC", "TYER", "\xa9day", "WM/Year"))
             if len(year) > 4 and year[:4].isdigit():
@@ -183,6 +198,7 @@ class MetadataService:
                 bit_depth=bit_depth,
                 codec=codec,
                 cover_path=cover_path,
+                compilation=compilation,
             )
         except Exception as exc:
             logger.warning("Failed to parse metadata for %s: %s", file_path, exc)

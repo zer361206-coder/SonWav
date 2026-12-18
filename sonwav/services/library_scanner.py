@@ -10,7 +10,7 @@ from typing import Callable
 from gi.repository import GLib
 
 from sonwav.config import AppConfig
-from sonwav.database.db import Database
+from sonwav.database.db import Database, TrackScanIndex, normalize_group_key
 from sonwav.services.folder_rules import (
     is_audio_file,
     is_blacklisted,
@@ -24,6 +24,11 @@ from sonwav.utils.time_utils import utc_now_iso
 
 logger = logging.getLogger(__name__)
 
+# Bumped when album grouping changes so the next incremental scan reparses old
+# rows once instead of leaving them in the previous grouping.
+_SCAN_VERSION = "2"
+_SCAN_VERSION_KEY = "library_scan_version"
+
 
 @dataclass(slots=True)
 class ScanProgress:
@@ -32,6 +37,20 @@ class ScanProgress:
     skipped_blacklisted: int
     errors_count: int
     message: str
+
+
+@dataclass(slots=True)
+class _FileRecord:
+    wl_id: int
+    path: Path
+    resolved_path: str
+    stat: os.stat_result
+    existing: TrackScanIndex | None
+    meta: TrackMetadata | None
+    artist: str
+    album: str
+    album_artist: str = ""
+    album_artist_explicit: bool = False
 
 
 class LibraryScanner:
@@ -73,6 +92,9 @@ class LibraryScanner:
         if callback is not None:
             GLib.idle_add(callback, progress)
 
+    # ------------------------------------------------------------------
+    # Scan pipeline
+    # ------------------------------------------------------------------
     def _run_scan(
         self,
         on_progress: Callable[[ScanProgress], None] | None,
@@ -96,9 +118,11 @@ class LibraryScanner:
             whitelist_roots = [normalize_folder_path(w.path) for w in whitelist_entries if w.enabled]
             blacklist_roots = [normalize_folder_path(b.path) for b in blacklist_entries if b.enabled]
 
-            existing_index = self.db.get_all_track_index_for_scan()
+            existing_index = self.db.get_track_scan_index()
+            force_reparse = self.db.get_setting(_SCAN_VERSION_KEY) != _SCAN_VERSION
             seen_paths: set[str] = set()
-            pending_upserts: list[tuple[int, Path, os.stat_result]] = []
+            records: list[_FileRecord] = []
+            parsed_count = 0
 
             for wl_entry in whitelist_entries:
                 if not wl_entry.enabled:
@@ -153,28 +177,76 @@ class LibraryScanner:
                         if st.st_size == 0:
                             continue
 
-                        resolved_str = str(fpath.resolve())
+                        resolved_path = fpath.resolve()
+                        resolved_str = str(resolved_path)
                         seen_paths.add(resolved_str)
                         tracks_found += 1
 
                         existing = existing_index.get(resolved_str)
-                        needs_parse = True
-                        if existing is not None:
-                            _, old_mtime, was_missing, old_excluded, old_wl_id = existing
-                            if (
-                                abs(old_mtime - st.st_mtime) < 1e-6
-                                and not was_missing
-                                and old_excluded is None
-                                and old_wl_id == wl_entry.id
-                            ):
-                                needs_parse = False
+                        unchanged = False
+                        if existing is not None and not force_reparse:
+                            unchanged = (
+                                abs(existing.modified_at - st.st_mtime) < 1e-6
+                                and existing.file_size == int(st.st_size)
+                                and not existing.missing
+                                and existing.excluded_reason is None
+                                and existing.whitelisted_folder_id == wl_entry.id
+                            )
 
-                        if needs_parse:
-                            pending_upserts.append((wl_entry.id, fpath.resolve(), st))
+                        if unchanged and existing is not None:
+                            records.append(
+                                _FileRecord(
+                                    wl_id=wl_entry.id,
+                                    path=resolved_path,
+                                    resolved_path=resolved_str,
+                                    stat=st,
+                                    existing=existing,
+                                    meta=None,
+                                    artist=existing.artist_name or "Unknown Artist",
+                                    album=existing.album_title or "Unknown Album",
+                                    album_artist=existing.album_artist,
+                                    album_artist_explicit=existing.album_artist_explicit,
+                                )
+                            )
+                            continue
 
-                        if len(pending_upserts) >= 50:
-                            errors_count += self._flush_upserts(pending_upserts)
-                            pending_upserts.clear()
+                        meta = self._parse_file(resolved_path)
+                        if meta is None:
+                            errors_count += 1
+                            if existing is not None:
+                                records.append(
+                                    _FileRecord(
+                                        wl_id=wl_entry.id,
+                                        path=resolved_path,
+                                        resolved_path=resolved_str,
+                                        stat=st,
+                                        existing=existing,
+                                        meta=None,
+                                        artist=existing.artist_name or "Unknown Artist",
+                                        album=existing.album_title or "Unknown Album",
+                                        album_artist=existing.album_artist,
+                                        album_artist_explicit=existing.album_artist_explicit,
+                                    )
+                                )
+                            continue
+
+                        records.append(
+                            _FileRecord(
+                                wl_id=wl_entry.id,
+                                path=resolved_path,
+                                resolved_path=resolved_str,
+                                stat=st,
+                                existing=existing,
+                                meta=meta,
+                                artist=meta.artist or "Unknown Artist",
+                                album=meta.album or "Unknown Album",
+                                album_artist=meta.album_artist.strip(),
+                                album_artist_explicit=bool(meta.album_artist.strip())
+                                or meta.compilation,
+                            )
+                        )
+                        parsed_count += 1
+                        if parsed_count % 50 == 0:
                             self._emit(
                                 on_progress,
                                 ScanProgress(
@@ -186,19 +258,24 @@ class LibraryScanner:
                                 ),
                             )
 
-            if pending_upserts:
-                errors_count += self._flush_upserts(pending_upserts)
-                pending_upserts.clear()
+            self._resolve_album_grouping(records)
+            errors_count += self._apply_records(
+                records,
+                on_progress=on_progress,
+                tracks_found=tracks_found,
+                skipped_blacklisted=skipped_blacklisted,
+                errors_count=errors_count,
+            )
 
             missing_ids: list[int] = []
-            for path_str, (track_id, _, _, excluded_reason, _) in existing_index.items():
+            for path_str, existing in existing_index.items():
                 if path_str in seen_paths:
                     continue
                 if is_blacklisted(Path(path_str), blacklist_roots):
                     continue
-                if excluded_reason == "blacklisted":
+                if existing.excluded_reason == "blacklisted":
                     continue
-                missing_ids.append(track_id)
+                missing_ids.append(existing.id)
 
             if missing_ids:
                 if auto_remove_missing:
@@ -206,7 +283,9 @@ class LibraryScanner:
                 else:
                     self.db.mark_tracks_missing(missing_ids)
 
+            self.db.delete_orphan_albums()
             cleanup_unused_covers(self.db.get_used_cover_paths())
+            self.db.set_setting(_SCAN_VERSION_KEY, _SCAN_VERSION)
 
             summary = f"Completed: {tracks_found} tracks found"
             if skipped_blacklisted > 0:
@@ -250,104 +329,215 @@ class LibraryScanner:
             with self._scan_lock:
                 self._scanning = False
 
-    def _flush_upserts(self, batch: list[tuple[int, Path, os.stat_result]]) -> int:
-        errors = 0
-        parsed_rows: list[tuple[int, Path, os.stat_result, TrackMetadata]] = []
-        for wl_id, fpath, st in batch:
-            try:
-                with fpath.open("rb") as fh:
-                    fh.read(16)
-                meta = self.metadata_service.extract(fpath)
-            except Exception as exc:
-                logger.warning("Skipping unreadable/corrupt file %s: %s", fpath, exc)
-                errors += 1
+    def _parse_file(self, fpath: Path) -> TrackMetadata | None:
+        try:
+            with fpath.open("rb") as fh:
+                fh.read(16)
+            meta = self.metadata_service.extract(fpath)
+        except Exception as exc:
+            logger.warning("Skipping unreadable/corrupt file %s: %s", fpath, exc)
+            return None
+        if meta is None:
+            return None
+        return meta
+
+    @staticmethod
+    def _resolve_album_grouping(records: list[_FileRecord]) -> None:
+        """Resolve Album Artist using tags first, then folder-level fallback."""
+        group_artists: dict[tuple[str, str], set[str]] = {}
+        for rec in records:
+            if rec.album_artist_explicit:
+                continue
+            folder = str(rec.path.parent)
+            group_key = (normalize_group_key(rec.album or "Unknown Album"), folder)
+            artist_key = normalize_group_key(rec.artist or "Unknown Artist")
+            group_artists.setdefault(group_key, set()).add(artist_key)
+
+        for rec in records:
+            if rec.meta is not None:
+                raw_album_artist = rec.meta.album_artist.strip()
+                if raw_album_artist:
+                    rec.album_artist = raw_album_artist
+                    rec.album_artist_explicit = True
+                elif rec.meta.compilation:
+                    rec.album_artist = "Various Artists"
+                    rec.album_artist_explicit = True
+                else:
+                    folder = str(rec.path.parent)
+                    group_key = (normalize_group_key(rec.album or "Unknown Album"), folder)
+                    if len(group_artists.get(group_key, set())) > 1:
+                        rec.album_artist = "Various Artists"
+                    else:
+                        rec.album_artist = rec.artist
+                    rec.album_artist_explicit = False
                 continue
 
-            if meta is None:
-                errors += 1
-                continue
-            parsed_rows.append((wl_id, fpath, st, meta))
+            if rec.album_artist_explicit:
+                rec.album_artist = rec.album_artist or rec.artist
+                rec.album_artist_explicit = True
+            else:
+                folder = str(rec.path.parent)
+                group_key = (normalize_group_key(rec.album or "Unknown Album"), folder)
+                if len(group_artists.get(group_key, set())) > 1:
+                    rec.album_artist = "Various Artists"
+                else:
+                    rec.album_artist = rec.artist
+                rec.album_artist_explicit = False
 
-        if not parsed_rows:
-            return errors
+    def _apply_records(
+        self,
+        records: list[_FileRecord],
+        *,
+        on_progress: Callable[[ScanProgress], None] | None,
+        tracks_found: int,
+        skipped_blacklisted: int,
+        errors_count: int,
+    ) -> int:
+        apply_errors = 0
+        batch_size = 100
+        for start in range(0, len(records), batch_size):
+            batch = records[start : start + batch_size]
+            now = utc_now_iso()
+            with self.db.transaction() as conn:
+                for rec in batch:
+                    try:
+                        if rec.meta is not None:
+                            self._upsert_parsed_record(conn, rec, now)
+                            continue
 
-        now = utc_now_iso()
-        with self.db.transaction() as conn:
-            for wl_id, fpath, st, meta in parsed_rows:
-                try:
-                    artist_id = self.db.get_or_create_artist(conn, meta.artist)
-                    album_artist_id = (
-                        artist_id
-                        if meta.album_artist == meta.artist
-                        else self.db.get_or_create_artist(conn, meta.album_artist)
-                    )
-                    album_id = self.db.get_or_create_album(
-                        conn,
-                        title=meta.album,
-                        artist_id=album_artist_id,
-                        year=meta.year,
-                        cover_path=meta.cover_path,
-                    )
-                    conn.execute(
-                        """
-                        INSERT INTO tracks (
-                            path, file_name, title, artist_id, album_id, album_artist,
-                            genre, year, track_number, duration, format, bitrate,
-                            sample_rate, bit_depth, codec, file_size, modified_at, cover_path,
-                            created_at, updated_at, missing, whitelisted_folder_id, excluded_reason
+                        existing = rec.existing
+                        if existing is None:
+                            continue
+                        desired_explicit = 1 if rec.album_artist_explicit else 0
+                        if (
+                            existing.album_artist == rec.album_artist
+                            and int(existing.album_artist_explicit) == desired_explicit
+                        ):
+                            continue
+                        artist_id = existing.artist_id or self.db.get_or_create_artist(
+                            conn, rec.artist
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL)
-                        ON CONFLICT(path) DO UPDATE SET
-                            file_name = excluded.file_name,
-                            title = excluded.title,
-                            artist_id = excluded.artist_id,
-                            album_id = excluded.album_id,
-                            album_artist = excluded.album_artist,
-                            genre = excluded.genre,
-                            year = excluded.year,
-                            track_number = excluded.track_number,
-                            duration = excluded.duration,
-                            format = excluded.format,
-                            bitrate = excluded.bitrate,
-                            sample_rate = excluded.sample_rate,
-                            bit_depth = excluded.bit_depth,
-                            codec = excluded.codec,
-                            file_size = excluded.file_size,
-                            modified_at = excluded.modified_at,
-                            cover_path = excluded.cover_path,
-                            updated_at = excluded.updated_at,
-                            missing = 0,
-                            whitelisted_folder_id = excluded.whitelisted_folder_id,
-                            excluded_reason = NULL
-                        """,
-                        (
-                            str(fpath),
-                            fpath.name,
-                            meta.title,
-                            artist_id,
-                            album_id,
-                            meta.album_artist,
-                            meta.genre,
-                            meta.year,
-                            meta.track_number,
-                            meta.duration,
-                            meta.audio_format,
-                            meta.bitrate,
-                            meta.sample_rate,
-                            meta.bit_depth,
-                            meta.codec,
-                            int(st.st_size),
-                            float(st.st_mtime),
-                            meta.cover_path,
-                            now,
-                            now,
-                            wl_id,
-                        ),
-                    )
-                except Exception as exc:
-                    logger.warning("Skipping track %s due to DB error: %s", fpath, exc)
-                    errors += 1
-        return errors
+                        album_id = self.db.get_or_create_album(
+                            conn,
+                            title=rec.album,
+                            album_artist=rec.album_artist,
+                            year=existing.year,
+                            cover_path=existing.cover_path,
+                        )
+                        conn.execute(
+                            """
+                            UPDATE tracks
+                            SET artist_id = ?, album_id = ?, album_artist = ?,
+                                album_artist_explicit = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                artist_id,
+                                album_id,
+                                rec.album_artist,
+                                desired_explicit,
+                                now,
+                                existing.id,
+                            ),
+                        )
+                    except Exception as exc:
+                        apply_errors += 1
+                        errors_count += 1
+                        logger.warning(
+                            "Skipping track %s due to DB error: %s",
+                            rec.resolved_path,
+                            exc,
+                        )
+            if batch_size and (start + batch_size) % 100 == 0:
+                self._emit(
+                    on_progress,
+                    ScanProgress(
+                        "Scanning…",
+                        tracks_found,
+                        skipped_blacklisted,
+                        errors_count,
+                        f"Updating {min(start + batch_size, len(records))} of {len(records)} tracks",
+                    ),
+                )
+        return apply_errors
+
+    def _upsert_parsed_record(
+        self,
+        conn: object,
+        rec: _FileRecord,
+        now: str,
+    ) -> None:
+        meta = rec.meta
+        if meta is None:
+            return
+        assert isinstance(conn, object)
+        artist_id = self.db.get_or_create_artist(conn, rec.artist)  # type: ignore[arg-type]
+        album_id = self.db.get_or_create_album(
+            conn,  # type: ignore[arg-type]
+            title=rec.album,
+            album_artist=rec.album_artist,
+            year=meta.year,
+            cover_path=meta.cover_path,
+        )
+        conn.execute(  # type: ignore[attr-defined]
+            """
+            INSERT INTO tracks (
+                path, file_name, title, artist_id, album_id, album_artist,
+                album_artist_explicit, genre, year, track_number, duration, format,
+                bitrate, sample_rate, bit_depth, codec, file_size, modified_at,
+                cover_path, created_at, updated_at, missing, whitelisted_folder_id,
+                excluded_reason
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL)
+            ON CONFLICT(path) DO UPDATE SET
+                file_name = excluded.file_name,
+                title = excluded.title,
+                artist_id = excluded.artist_id,
+                album_id = excluded.album_id,
+                album_artist = excluded.album_artist,
+                album_artist_explicit = excluded.album_artist_explicit,
+                genre = excluded.genre,
+                year = excluded.year,
+                track_number = excluded.track_number,
+                duration = excluded.duration,
+                format = excluded.format,
+                bitrate = excluded.bitrate,
+                sample_rate = excluded.sample_rate,
+                bit_depth = excluded.bit_depth,
+                codec = excluded.codec,
+                file_size = excluded.file_size,
+                modified_at = excluded.modified_at,
+                cover_path = excluded.cover_path,
+                updated_at = excluded.updated_at,
+                missing = 0,
+                whitelisted_folder_id = excluded.whitelisted_folder_id,
+                excluded_reason = NULL
+            """,
+            (
+                rec.resolved_path,
+                rec.path.name,
+                meta.title,
+                artist_id,
+                album_id,
+                rec.album_artist,
+                1 if rec.album_artist_explicit else 0,
+                meta.genre,
+                meta.year,
+                meta.track_number,
+                meta.duration,
+                meta.audio_format,
+                meta.bitrate,
+                meta.sample_rate,
+                meta.bit_depth,
+                meta.codec,
+                int(rec.stat.st_size),
+                float(rec.stat.st_mtime),
+                meta.cover_path,
+                now,
+                now,
+                rec.wl_id,
+            ),
+        )
 
     def apply_blacklist_now(self, blacklist_path: Path) -> int:
         affected = self.db.exclude_tracks_under_prefix(str(blacklist_path), reason="blacklisted")
@@ -357,5 +547,6 @@ class LibraryScanner:
     def remove_whitelist_and_tracks(self, whitelist_id: int, folder_path: Path) -> int:
         removed = self.db.delete_tracks_for_whitelist(whitelist_id, str(folder_path))
         self.db.remove_whitelisted_folder(whitelist_id)
+        self.db.delete_orphan_albums()
         cleanup_unused_covers(self.db.get_used_cover_paths())
         return removed

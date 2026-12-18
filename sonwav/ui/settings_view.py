@@ -74,6 +74,7 @@ class SettingsView(Gtk.ScrolledWindow):
         on_theme_changed: Callable[[str], None],
         on_volume_default_changed: Callable[[float], None],
         on_crossfade_changed: Callable[[float], None],
+        on_crossfade_enabled_changed: Callable[[bool], None],
         on_toast: Callable[[str], None],
         on_app_data_removed: Callable[[], None],
         get_parent_window: Callable[[], Gtk.Window | None],
@@ -87,6 +88,7 @@ class SettingsView(Gtk.ScrolledWindow):
         self._on_theme_changed = on_theme_changed
         self._on_volume_default_changed = on_volume_default_changed
         self._on_crossfade_changed = on_crossfade_changed
+        self._on_crossfade_enabled_changed = on_crossfade_enabled_changed
         self._on_toast = on_toast
         self._on_app_data_removed = on_app_data_removed
         self._get_parent_window = get_parent_window
@@ -128,7 +130,7 @@ class SettingsView(Gtk.ScrolledWindow):
         container.append(self.scan_status_box)
 
         # --------------------------------------------------------------
-        # Bagian 1: Whitelisted Music Folders
+        # Section 1: Whitelisted Music Folders
         # --------------------------------------------------------------
         self.wl_group = Adw.PreferencesGroup(
             title="Whitelisted Music Folders",
@@ -154,7 +156,7 @@ class SettingsView(Gtk.ScrolledWindow):
         container.append(self.wl_group)
 
         # --------------------------------------------------------------
-        # Bagian 2: Blacklisted Folders
+        # Section 2: Blacklisted Folders
         # --------------------------------------------------------------
         self.bl_group = Adw.PreferencesGroup(
             title="Blacklisted Folders",
@@ -174,7 +176,7 @@ class SettingsView(Gtk.ScrolledWindow):
         container.append(self.bl_group)
 
         # --------------------------------------------------------------
-        # Bagian 3: Pengaturan Umum
+        # Section 3: General Settings
         # --------------------------------------------------------------
         gen_group = Adw.PreferencesGroup(title="General &amp; Library Behavior")
 
@@ -230,9 +232,16 @@ class SettingsView(Gtk.ScrolledWindow):
             description="Crossfade and the providers used when a track has no local lyrics.",
         )
 
+        self.crossfade_enabled_switch = self._add_switch_row(
+            playback_group,
+            title="Enable crossfade",
+            subtitle="Overlap the end of one track with the start of the next",
+            on_toggled=self._on_crossfade_enabled_toggled,
+        )
+
         self.crossfade_row = Adw.SpinRow.new_with_range(1.0, 5.0, 0.5)
         self.crossfade_row.set_title("Crossfade duration")
-        self.crossfade_row.set_subtitle("Overlap between consecutive tracks (1–5 seconds)")
+        self.crossfade_row.set_subtitle("Overlap between tracks when crossfade is enabled (1–5 seconds)")
         self.crossfade_row.set_digits(1)
         self.crossfade_row.connect("notify::value", self._on_crossfade_selected)
         playback_group.add(self.crossfade_row)
@@ -257,7 +266,7 @@ class SettingsView(Gtk.ScrolledWindow):
         container.append(playback_group)
 
         # --------------------------------------------------------------
-        # Bagian 4: Reset & Penghapusan Data XDG
+        # Section 4: Reset & XDG Data Removal
         # --------------------------------------------------------------
         data_group = Adw.PreferencesGroup(
             title="Storage &amp; Maintenance",
@@ -356,11 +365,15 @@ class SettingsView(Gtk.ScrolledWindow):
 
             crossfade = self.config.get_float("crossfade_seconds", 1.0)
             self.crossfade_row.set_value(max(1.0, min(5.0, crossfade)))
+            self.crossfade_enabled_switch.set_active(
+                self.config.get_bool("crossfade_enabled")
+            )
             self.online_lyrics_switch.set_active(self.config.get_bool("online_lyrics"))
             for key, switch in self.provider_switches.items():
                 switch.set_active(self.config.get_bool(f"lyrics_provider_{key}"))
         finally:
             self._suppress_switches = False
+        self._update_crossfade_sensitivity()
         self._update_provider_sensitivity()
 
         if self._folders_dirty:
@@ -562,6 +575,17 @@ class SettingsView(Gtk.ScrolledWindow):
         vol = scale.get_value()
         self.config.set_float("default_volume", vol)
         self._on_volume_default_changed(vol)
+
+    def _on_crossfade_enabled_toggled(self, sw: Gtk.Switch, _pspec: object) -> None:
+        if self._suppress_switches:
+            return
+        enabled = sw.get_active()
+        self.config.set_bool("crossfade_enabled", enabled)
+        self._on_crossfade_enabled_changed(enabled)
+        self._update_crossfade_sensitivity()
+
+    def _update_crossfade_sensitivity(self) -> None:
+        self.crossfade_row.set_sensitive(self.crossfade_enabled_switch.get_active())
 
     def _on_crossfade_selected(self, row: Adw.SpinRow, _pspec: object) -> None:
         if self._suppress_switches:

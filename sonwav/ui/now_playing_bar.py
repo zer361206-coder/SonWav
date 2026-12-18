@@ -46,6 +46,7 @@ class NowPlayingBar(Gtk.Box):
         self._state = PlaybackState.STOPPED
         self._repeat_mode = RepeatMode.OFF
         self._on_shuffle_toggle = on_shuffle_toggle
+        self._updating_shuffle = False
 
         # One flat row. A plain Box is deliberate: Adw.Clamp's height-for-width
         # pass inflates the strip when its maximum-size exceeds the available
@@ -216,6 +217,8 @@ class NowPlayingBar(Gtk.Box):
             self._on_volume(scale.get_value())
 
     def _on_shuffle_toggled(self, button: Gtk.ToggleButton) -> None:
+        if self._updating_shuffle:
+            return
         self._on_shuffle_toggle(button.get_active())
 
     # ------------------------------------------------------------------
@@ -276,6 +279,23 @@ class NowPlayingBar(Gtk.Box):
             self.volume_icon.set_icon(icon)
         finally:
             self._updating_volume = False
+
+    def set_shuffle(self, enabled: bool) -> None:
+        self._updating_shuffle = True
+        try:
+            self.shuffle_btn.set_active(enabled)
+        finally:
+            self._updating_shuffle = False
+        # Use the same accent class as the active Repeat button so Shuffle
+        # follows the system/application accent colour in both the mini bar
+        # and the full-screen view.
+        if enabled:
+            self.shuffle_btn.add_css_class("accent")
+        else:
+            self.shuffle_btn.remove_css_class("accent")
+        self.shuffle_btn.set_tooltip_text(
+            "Shuffle: On" if enabled else "Shuffle: Off"
+        )
 
     def set_repeat_mode(self, mode: RepeatMode) -> None:
         if mode == self._repeat_mode:

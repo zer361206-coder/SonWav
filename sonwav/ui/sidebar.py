@@ -26,8 +26,13 @@ class Sidebar(Gtk.Box):
 
         self.listbox = Gtk.ListBox()
         self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.listbox.set_activate_on_single_click(False)
         self.listbox.add_css_class("navigation-sidebar")
         self.listbox.connect("row-selected", self._on_row_selected)
+        # Selecting an already-selected row does not emit row-selected. The
+        # activation signal lets a second click on Albums/Artists still leave
+        # a detail page and return to its list.
+        self.listbox.connect("row-activated", self._on_row_activated)
 
         self._rows: dict[str, Gtk.ListBoxRow] = {}
         self._icons: dict[str, Gtk.Image] = {}
@@ -80,16 +85,26 @@ class Sidebar(Gtk.Box):
 
     def select(self, key: str) -> None:
         row = self._rows.get(key)
-        if row is not None:
-            self.listbox.select_row(row)
-
-    def _on_row_selected(self, _lb: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
         if row is None:
             return
+        if self.listbox.get_selected_row() is row:
+            self._navigate_row(row)
+        else:
+            self.listbox.select_row(row)
 
+    def _navigate_row(self, row: Gtk.ListBoxRow) -> None:
         key = getattr(row, "_nav_key", "library")
         self._set_active(key)
         self._on_navigate(key)
+
+    def _on_row_selected(self, _lb: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
+        if row is not None:
+            self._navigate_row(row)
+
+    def _on_row_activated(self, _lb: Gtk.ListBox, row: Gtk.ListBoxRow) -> None:
+        # Covers clicks on the row that is already the active sidebar item
+        # (for example while an Album/Artist detail page is open).
+        self._navigate_row(row)
 
     def _set_active(self, key: str) -> None:
         if key == self._active_key:

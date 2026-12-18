@@ -25,7 +25,9 @@ CREATE TABLE IF NOT EXISTS artists (
 CREATE TABLE IF NOT EXISTS albums (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
+    title_key TEXT NOT NULL DEFAULT '',
     artist_id INTEGER,
+    album_artist_key TEXT NOT NULL DEFAULT '',
     year TEXT NOT NULL DEFAULT '',
     cover_path TEXT,
     created_at TEXT NOT NULL,
@@ -41,6 +43,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     artist_id INTEGER,
     album_id INTEGER,
     album_artist TEXT NOT NULL DEFAULT '',
+    album_artist_explicit INTEGER NOT NULL DEFAULT 0,
     genre TEXT NOT NULL DEFAULT '',
     year TEXT NOT NULL DEFAULT '',
     track_number INTEGER,

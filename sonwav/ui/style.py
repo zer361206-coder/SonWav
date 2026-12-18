@@ -386,6 +386,82 @@ listview.track-list > .track-row:selected {
 }
 
 /* ------------------------------------------------------------------ */
+/* Album / Artist detail pages                                         */
+/* ------------------------------------------------------------------ */
+.detail-hero {
+  background-color: @sw_surface;
+  border: 1px solid @sw_hairline;
+  border-radius: 14px;
+  padding: 14px;
+}
+
+.detail-cover {
+  border-radius: 12px;
+  background-color: @sw_surface_active;
+}
+
+.detail-eyebrow {
+  font-size: 0.72em;
+  font-weight: 700;
+  color: @sw_muted;
+}
+
+.detail-title {
+  font-size: 1.50em;
+  font-weight: 700;
+  color: @window_fg_color;
+}
+
+.detail-meta {
+  font-size: 0.90em;
+  color: @sw_muted;
+}
+
+.crumb-button {
+  padding: 3px 6px;
+  min-height: 26px;
+}
+
+.crumb-current {
+  font-weight: 600;
+  color: @window_fg_color;
+}
+
+/* ------------------------------------------------------------------ */
+/* Multi-select mode                                                   */
+/* ------------------------------------------------------------------ */
+.selection-bar {
+  background-color: @sw_surface;
+  border: 1px solid @sw_hairline;
+  border-radius: 10px;
+  padding: 6px 8px;
+}
+
+.track-check {
+  min-width: 20px;
+  min-height: 20px;
+  margin-right: 2px;
+}
+
+.select-toggle:checked {
+  background-color: @sw_accent_soft;
+  color: @accent_color;
+}
+
+.track-row.selected,
+.track-row.selected:hover {
+  background-color: @sw_accent_soft;
+}
+
+.track-row.now-playing.selected {
+  background-color: @sw_accent_soft_hover;
+}
+
+.track-row.selected .track-title {
+  color: @accent_color;
+}
+
+/* ------------------------------------------------------------------ */
 /* Status banners and empty states                                     */
 /* ------------------------------------------------------------------ */
 .scan-banner {
@@ -527,6 +603,32 @@ listview.track-list > .track-row:selected {
   padding: 4px 10px 4px 0;
 }
 
+.npv-lyrics-header {
+  padding: 0 2px;
+  min-height: 30px;
+}
+
+.npv-translit-slot {
+  padding-left: 8px;
+}
+
+.npv-translit-toggle {
+  font-size: 0.76em;
+  padding: 3px 8px;
+  min-height: 24px;
+  border-radius: 999px;
+  color: @sw_muted;
+}
+
+.npv-translit-toggle:checked {
+  background-color: @sw_accent_soft;
+  color: @accent_color;
+}
+
+.npv-line-block {
+  transition: opacity 160ms ease-out;
+}
+
 .npv-line {
   font-family: "Rubik", sans-serif;
   font-size: 1.30em;
@@ -538,27 +640,31 @@ listview.track-list > .track-row:selected {
   color: @window_fg_color;
 }
 
-.npv-line.active {
+.npv-transliteration {
+  font-family: "Rubik", sans-serif;
+  font-size: 0.80em;
+  color: alpha(@sw_muted, 0.88);
+  transition: color 160ms ease-out;
+}
+
+.npv-line-block.active .npv-line {
   color: @window_fg_color;
   font-weight: 600;
 }
 
-.npv-aux {
-  border-top: 1px solid @sw_hairline;
-  padding: 8px 10px 2px;
-  margin-top: 2px;
+.npv-line-block.active .npv-transliteration {
+  color: alpha(@window_fg_color, 0.76);
 }
 
-.npv-aux-romaji {
+.npv-translation {
   font-family: "Rubik", sans-serif;
-  font-size: 0.82em;
-  color: @sw_muted;
-}
-
-.npv-aux-translation {
-  font-family: "Rubik", sans-serif;
-  font-size: 0.88em;
+  font-size: 0.84em;
   color: alpha(@window_fg_color, 0.82);
+  transition: color 160ms ease-out;
+}
+
+.npv-line-block.active .npv-translation {
+  color: @window_fg_color;
 }
 
 .npv-lyrics-empty {
@@ -605,6 +711,16 @@ listview.track-list > .track-row:selected {
   border-radius: 999px;
 }
 
+/* Active Shuffle/Repeat use the theme accent colour, matching Repeat's
+   existing .accent state in both the mini bar and the full-screen view. */
+.transport-btn.accent,
+.transport-btn:checked,
+.npv-transport-btn.accent,
+.npv-transport-btn:checked {
+  background-color: @accent_bg_color;
+  color: @accent_fg_color;
+}
+
 .npv-time {
   font-size: 0.78em;
   min-width: 38px;
@@ -631,17 +747,32 @@ listview.track-list > .track-row:selected {
   background-color: @window_bg_color;
 }
 
+.loading-phase {
+  background-color: transparent;
+}
+
 .loading-title {
   font-family: "Rubik", sans-serif;
   font-size: 1.60em;
   font-weight: 700;
   color: @window_fg_color;
+  animation: sw-rise 360ms cubic-bezier(0.22, 0.61, 0.36, 1) both;
 }
 
 .loading-spinner {
   color: @accent_color;
   min-width: 34px;
   min-height: 34px;
+}
+
+.reduce-motion .loading-title {
+  animation: none;
+}
+
+.reduce-motion .track-row,
+.reduce-motion .track-title,
+.reduce-motion .npv-transliteration {
+  transition: none;
 }
 """
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import binascii
 import bisect
+import hashlib
 import json
 import logging
 import re
@@ -22,6 +23,8 @@ import mutagen
 
 from sonwav import __version__
 from sonwav.models import Track
+from sonwav.paths import get_cache_dir
+from sonwav.services.transliteration import transliterate_lines
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +41,7 @@ class LyricLine:
     text: str
     romaji: str | None = None
     translation: str | None = None
+    transliteration: str | None = None
 
 
 @dataclass(slots=True)
@@ -77,7 +81,10 @@ _LRC_METADATA = re.compile(
 _LRC_VOICE = re.compile(r"^v\d+:\s*", re.IGNORECASE)
 # Some sources (e.g. SpotiFLAC exports) attach a Base64-encoded romaji or
 # translation as a comment tag, keyed by the line's start time in milliseconds.
-_LRC_AUX = re.compile(r"^\[x-(romaji|translation):([^\]:]+):(.*)\]$", re.IGNORECASE)
+_LRC_AUX = re.compile(
+    r"^\[x-(romaji|translation):((?:\d+:)?\d+(?:\.\d+)?):(.*)\]$",
+    re.IGNORECASE,
+)
 _LRC_CLOCK = re.compile(r"^(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?$")
 _LYRIC_KEYS = (
     "lyrics",
@@ -368,17 +375,28 @@ def _sidecar_paths(track: Track) -> tuple[Path, ...]:
 # Online providers
 # ----------------------------------------------------------------------
 def _http_get(url: str, timeout: float) -> tuple[bytes, str]:
+    host = urllib.parse.urlparse(url).netloc
     request = urllib.request.Request(
         url,
         headers={
             "User-Agent": _USER_AGENT,
             "Accept": "application/json, text/html;q=0.9, */*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9,ja;q=0.8,ko;q=0.7,zh;q=0.6",
         },
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        body = response.read(_MAX_RESPONSE_BYTES)
-        charset = response.headers.get_content_charset() or "utf-8"
-    return body, charset
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read(_MAX_RESPONSE_BYTES + 1)
+            if len(body) > _MAX_RESPONSE_BYTES:
+                raise ValueError(f"Lyrics response from {host} is too large")
+            charset = response.headers.get_content_charset() or "utf-8"
+        return body, charset
+    except urllib.error.HTTPError as exc:
+        logger.info("Lyrics provider %s returned HTTP %s", host, exc.code)
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        logger.info("Lyrics request to %s failed: %s", host, exc)
+        raise
 
 
 def _fetch_json(url: str, timeout: float) -> object:
@@ -493,7 +511,10 @@ def _fetch_lrcred(track: Track, timeout: float) -> Lyrics | None:
         text = _fetch_text(f"https://lrc.red/s/{isrc}.lrc", timeout)
     except urllib.error.HTTPError as exc:
         if exc.code not in {403, 404}:
-            raise
+            logger.debug("lrc.red .lrc unavailable for %s (HTTP %s)", isrc, exc.code)
+        text = ""
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        logger.info("lrc.red .lrc fetch failed: %s", exc)
         text = ""
     if text.strip():
         lyrics = _text_to_lyrics(text)
@@ -501,7 +522,11 @@ def _fetch_lrcred(track: Track, timeout: float) -> Lyrics | None:
             return lyrics
     try:
         ttml = _fetch_text(f"https://lrc.red/s/{isrc}.ttml", timeout)
-    except urllib.error.HTTPError:
+    except urllib.error.HTTPError as exc:
+        logger.debug("lrc.red .ttml unavailable for %s (HTTP %s)", isrc, exc.code)
+        return None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        logger.info("lrc.red .ttml fetch failed: %s", exc)
         return None
     return _parse_ttml(ttml)
 
@@ -615,11 +640,18 @@ def _fetch_lyricsplus(track: Track, timeout: float) -> Lyrics | None:
         try:
             payload = _fetch_json(f"{endpoint}?{query}", timeout)
             break
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+            json.JSONDecodeError,
+            ValueError,
+        ) as exc:
             last_error = exc
+            logger.info("LyricsPlus endpoint %s failed: %s", endpoint, exc)
     if payload is None:
         if last_error is not None:
-            raise last_error
+            logger.debug("All LyricsPlus endpoints failed: %s", last_error)
         return None
     entries = payload.get("lyrics") if isinstance(payload, dict) else None
     if not isinstance(entries, list):
@@ -690,7 +722,8 @@ class LyricsService:
     Local lookups stay synchronous because they are cheap. Online searches run
     on a worker thread and deliver their result through *on_result*, which the
     caller must marshal back to the main loop (for example with
-    ``GLib.idle_add``).
+    ``GLib.idle_add``). Successful online lyrics and their CJK transliteration
+    are cached on disk so replaying a track needs neither CPU nor network.
     """
 
     _MAX_CACHE = 64
@@ -712,6 +745,9 @@ class LyricsService:
             if getattr(config, "get_bool")(f"lyrics_provider_{provider.key}")
         ]
 
+    # ------------------------------------------------------------------
+    # Local and cached lookup
+    # ------------------------------------------------------------------
     def get(self, track: Track | None) -> Lyrics | None:
         if track is None:
             return None
@@ -723,13 +759,23 @@ class LyricsService:
                 return cached[1]
         else:
             lyrics = self._load(track)
+            if lyrics is not None:
+                self._apply_transliteration(lyrics)
             if len(self._cache) >= self._MAX_CACHE:
                 self._cache.clear()
             self._cache[track.path] = (modified, lyrics)
             if lyrics is not None:
                 return lyrics
 
-        return self._cached_online(track.path)
+        in_memory = self._cached_online(track.path)
+        if in_memory is not None:
+            return in_memory
+        disk = self._load_online_cache(track)
+        if disk is not None:
+            with self._online_lock:
+                self._online_cache[track.path] = (time.monotonic(), disk)
+            return disk
+        return None
 
     def search_online(
         self,
@@ -746,6 +792,13 @@ class LyricsService:
         cached = self._cached_online(key, allow_none=True)
         if cached is not _MISSING:
             on_result(cached)
+            return
+
+        disk = self._load_online_cache(track)
+        if disk is not None:
+            with self._online_lock:
+                self._online_cache[key] = (time.monotonic(), disk)
+            on_result(disk)
             return
 
         with self._online_lock:
@@ -770,6 +823,7 @@ class LyricsService:
         for provider in providers:
             remaining = deadline - time.monotonic()
             if remaining <= 0.5:
+                logger.info("Lyrics search budget exhausted for %r", track.title)
                 break
             fetcher = _FETCHERS.get(provider)
             if fetcher is None:
@@ -777,17 +831,31 @@ class LyricsService:
             try:
                 result = fetcher(track, min(_PROVIDER_TIMEOUT, remaining))
             except Exception as exc:
-                logger.debug("Lyrics provider %s failed: %s", provider, exc)
+                logger.info(
+                    "Lyrics provider %s failed for %r: %s: %s",
+                    provider,
+                    track.title,
+                    type(exc).__name__,
+                    exc,
+                )
                 result = None
             if result is not None and not result.is_empty:
                 break
             result = None
 
+        if result is not None:
+            self._apply_transliteration(result)
+            self._save_online_cache(track, result)
+
         with self._online_lock:
             self._online_cache[key] = (time.monotonic(), result)
             if len(self._online_cache) > _ONLINE_CACHE_MAX:
-                oldest = sorted(self._online_cache.items(), key=lambda item: item[1][0])
-                for old_key, _value in oldest[: len(self._online_cache) - _ONLINE_CACHE_MAX]:
+                oldest = sorted(
+                    self._online_cache.items(), key=lambda item: item[1][0]
+                )
+                for old_key, _value in oldest[
+                    : len(self._online_cache) - _ONLINE_CACHE_MAX
+                ]:
                     self._online_cache.pop(old_key, None)
             callbacks = self._online_pending.pop(key, [])
 
@@ -814,6 +882,172 @@ class LyricsService:
             if lyrics is None and not allow_none:
                 return None
             return lyrics
+
+    # ------------------------------------------------------------------
+    # Disk cache: fetched lyrics + transliteration
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _cache_dir() -> Path | None:
+        try:
+            directory = get_cache_dir() / "lyrics"
+            directory.mkdir(parents=True, exist_ok=True)
+            return directory
+        except OSError as exc:
+            logger.debug("Lyrics cache directory unavailable: %s", exc)
+            return None
+
+    @staticmethod
+    def _track_cache_path(track: Track) -> Path | None:
+        directory = LyricsService._cache_dir()
+        if directory is None:
+            return None
+        key_source = "|".join(
+            (
+                str(Path(track.path).resolve()),
+                track.title or "",
+                track.artist_name or "",
+            )
+        )
+        digest = hashlib.sha1(key_source.encode("utf-8", "replace")).hexdigest()[:24]
+        return directory / f"lyrics_{digest}.json"
+
+    @staticmethod
+    def _serialize_lines(lines: list[LyricLine]) -> list[dict[str, object]]:
+        return [
+            {
+                "time": line.time,
+                "text": line.text,
+                "romaji": line.romaji,
+                "translation": line.translation,
+                "transliteration": line.transliteration,
+            }
+            for line in lines
+        ]
+
+    @staticmethod
+    def _deserialize_lines(raw: object) -> list[LyricLine] | None:
+        if not isinstance(raw, list):
+            return None
+        lines: list[LyricLine] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            text = item.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            raw_time = item.get("time")
+            line_time: float | None
+            if isinstance(raw_time, (int, float)):
+                line_time = float(raw_time)
+            else:
+                line_time = None
+            optional: dict[str, str | None] = {}
+            for key in ("romaji", "translation", "transliteration"):
+                value = item.get(key)
+                optional[key] = str(value) if isinstance(value, str) and value.strip() else None
+            lines.append(
+                LyricLine(
+                    line_time,
+                    text,
+                    romaji=optional["romaji"],
+                    translation=optional["translation"],
+                    transliteration=optional["transliteration"],
+                )
+            )
+        return lines or None
+
+    def _load_online_cache(self, track: Track) -> Lyrics | None:
+        path = self._track_cache_path(track)
+        if path is None or not path.is_file():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            logger.debug("Ignoring unreadable lyrics cache %s: %s", path.name, exc)
+            return None
+        if not isinstance(payload, dict):
+            return None
+        signature = payload.get("signature")
+        current_signature = self._signature(track)
+        if not isinstance(signature, (int, float)) or abs(signature - current_signature) > 1e-6:
+            return None
+        lines = self._deserialize_lines(payload.get("lines"))
+        if lines is None:
+            return None
+        return Lyrics(lines, bool(payload.get("synced", False)))
+
+    def _save_online_cache(self, track: Track, lyrics: Lyrics) -> None:
+        path = self._track_cache_path(track)
+        if path is None or lyrics.is_empty:
+            return
+        payload = {
+            "version": 1,
+            "signature": self._signature(track),
+            "synced": lyrics.synced,
+            "lines": self._serialize_lines(lyrics.lines),
+        }
+        tmp_path = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
+        try:
+            tmp_path.write_text(
+                json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+            )
+            tmp_path.replace(path)
+        except OSError as exc:
+            logger.debug("Could not write lyrics cache %s: %s", path.name, exc)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _apply_transliteration(self, lyrics: Lyrics) -> None:
+        """Attach cached or freshly computed romaji/pinyin/romaja per line."""
+        if lyrics.is_empty:
+            return
+        texts = [line.text for line in lyrics.lines]
+        digest = hashlib.sha1("\n".join(texts).encode("utf-8")).hexdigest()[:24]
+        directory = self._cache_dir()
+        cache_path = directory / f"translit_{digest}.json" if directory else None
+        values: list[str | None] | None = None
+
+        if cache_path is not None and cache_path.is_file():
+            try:
+                raw_cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                if (
+                    isinstance(raw_cached, list)
+                    and len(raw_cached) == len(texts)
+                    and all(item is None or isinstance(item, str) for item in raw_cached)
+                ):
+                    values = [
+                        item if isinstance(item, str) and item.strip() else None
+                        for item in raw_cached
+                    ]
+            except (OSError, ValueError) as exc:
+                logger.debug("Ignoring unreadable transliteration cache: %s", exc)
+
+        if values is None:
+            try:
+                values = transliterate_lines(texts)
+            except Exception as exc:
+                logger.info("Transliteration skipped after error: %s", exc)
+                values = [None] * len(texts)
+            if cache_path is not None and any(values):
+                tmp_path = cache_path.with_name(
+                    f"{cache_path.name}.{threading.get_ident()}.tmp"
+                )
+                try:
+                    tmp_path.write_text(
+                        json.dumps(values, ensure_ascii=False), encoding="utf-8"
+                    )
+                    tmp_path.replace(cache_path)
+                except OSError as exc:
+                    logger.debug("Could not write transliteration cache: %s", exc)
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        for line, value in zip(lyrics.lines, values):
+            line.transliteration = value
 
     @staticmethod
     def _signature(track: Track) -> float:

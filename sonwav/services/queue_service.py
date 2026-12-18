@@ -23,7 +23,7 @@ class QueueService:
         self._tracks = self.db.get_queue_tracks()
         if not self._tracks:
             self._current_index = -1
-        elif self._current_index >= len(self._tracks):
+        elif self._current_index < 0 or self._current_index >= len(self._tracks):
             self._current_index = 0
 
     def get_tracks(self) -> list[Track]:
@@ -38,6 +38,9 @@ class QueueService:
         return None
 
     def set_current_index(self, index: int) -> Track | None:
+        if index == -1:
+            self._current_index = -1
+            return None
         if 0 <= index < len(self._tracks):
             self._current_index = index
             return self._tracks[index]

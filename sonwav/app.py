@@ -81,9 +81,6 @@ class SonWavApplication(Adw.Application):
         )
         self.window.present()
 
-        if self.config.get_bool("auto_scan_on_startup"):
-            self.window.start_library_scan()
-
     def apply_theme(self, theme: str) -> None:
         style_mgr = Adw.StyleManager.get_default()
         if theme == "light":
@@ -95,6 +92,8 @@ class SonWavApplication(Adw.Application):
 
     def do_shutdown(self) -> None:
         logger.info("Shutting down SonWav...")
+        if self.window is not None:
+            self.window.flush_playback_state()
         if self.playback_service is not None:
             self.playback_service.cleanup()
         if self.db is not None:

@@ -26,5 +26,8 @@ class PlaylistService:
     def add_track(self, playlist_id: int, track_id: int) -> None:
         self.db.add_track_to_playlist(playlist_id, track_id)
 
+    def add_tracks(self, playlist_id: int, track_ids: list[int]) -> tuple[int, int]:
+        return self.db.add_tracks_to_playlist(playlist_id, track_ids)
+
     def remove_track_at(self, playlist_id: int, position: int) -> None:
         self.db.remove_track_from_playlist(playlist_id, position)
