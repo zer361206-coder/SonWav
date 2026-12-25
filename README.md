@@ -1,6 +1,6 @@
 # SonWav — Offline Linux Music Player
 
-SonWav is an offline music player for Debian/Ubuntu Linux built with Python 3.12+, GTK 4, Libadwaita, GStreamer 1.0, SQLite, and Mutagen.
+SonWav is an offline music player for Linux built with Python 3.12+, GTK 4, Libadwaita, GStreamer 1.0, SQLite, and Mutagen.
 
 ## Running the App
 ```bash
