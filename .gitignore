@@ -5,6 +5,9 @@ __pycache__/
 
 # Build artefacts
 *.deb
+*.pkg.tar.zst
+/packaging/src/
+/packaging/pkg/
 build/
 dist/
 
