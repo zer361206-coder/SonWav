@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import bisect
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -8,14 +9,14 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, GLib, Gtk
+gi.require_version("Pango", "1.0")
+from gi.repository import Adw, GLib, Gtk, Pango
 
 from sonwav.models import Track
 from sonwav.services.lyrics_service import Lyrics, LyricsService
 from sonwav.utils.audio_quality import QualityTag, quality_tags
 from sonwav.services.playback_service import PlaybackState
 from sonwav.services.queue_service import RepeatMode
-from sonwav.ui.animations import restart_animation
 from sonwav.ui.widgets import CoverArt, CrossfadeIcon
 from sonwav.utils.time_utils import format_duration
 
@@ -62,6 +63,8 @@ class NowPlayingView(Gtk.Box):
         self._active_line = -1
         self._last_position = 0.0
         self._scroll_source: int | None = None
+        self._scroll_anim: int | None = None
+        self._manual_scroll_until = 0.0
         self._pending_line = -1
         self._updating_seek = False
         self._updating_volume = False
@@ -80,7 +83,7 @@ class NowPlayingView(Gtk.Box):
         header.append(spacer)
 
         self.close_btn = Gtk.Button.new_from_icon_name("view-restore-symbolic")
-        self.close_btn.set_tooltip_text("Exit full screen (Esc)")
+        self.close_btn.set_tooltip_text("Exit immersive view (Esc)")
         self.close_btn.add_css_class("npv-close")
         self.close_btn.connect("clicked", lambda _b: on_close())
         header.append(self.close_btn)
@@ -99,8 +102,10 @@ class NowPlayingView(Gtk.Box):
         clamp.set_child(self.body)
 
         art = self._build_artwork()
+        # Fixed art panel width gives the lyrics column the remaining space
+        # and keeps the divider consistently left of centre.
         art.set_hexpand(False)
-        art.set_size_request(360, -1)
+        art.set_size_request(440, -1)
         self.art = art
         self.body.append(art)
 
@@ -126,50 +131,51 @@ class NowPlayingView(Gtk.Box):
         art = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         art.add_css_class("npv-art")
         art.set_valign(Gtk.Align.CENTER)
-        art.set_halign(Gtk.Align.CENTER)
+        art.set_halign(Gtk.Align.FILL)
+        art.set_hexpand(False)
 
         self.cover = CoverArt(300, css_class="npv-cover")
+        self.cover.set_halign(Gtk.Align.START)
         art.append(self.cover)
 
-        # All three metadata labels fill the same width and centre their text,
-        # so the artist and album sit under the title instead of hugging the
-        # left edge when their text is shorter than the title.
-        self.title_label = Gtk.Label(label="Not Playing", xalign=0.5)
+        # Song information is always pinned to the left edge of the immersive
+        # panel, independent of window width; long text is truncated with an
+        # ellipsis so it never pushes the centre or right areas.
+        self.title_label = Gtk.Label(label="Not Playing", xalign=0.0)
         self.title_label.set_hexpand(True)
-        self.title_label.set_ellipsize(3)
-        self.title_label.set_wrap(True)
-        self.title_label.set_justify(Gtk.Justification.CENTER)
-        self.title_label.set_max_width_chars(30)
+        self.title_label.set_wrap(False)
+        self.title_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.title_label.set_justify(Gtk.Justification.LEFT)
+        self.title_label.set_max_width_chars(34)
         self.title_label.add_css_class("npv-title")
         art.append(self.title_label)
 
-        self.artist_label = Gtk.Label(label="Select a track", xalign=0.5)
+        self.artist_label = Gtk.Label(label="Select a track", xalign=0.0)
         self.artist_label.set_hexpand(True)
-        self.artist_label.set_ellipsize(3)
-        self.artist_label.set_justify(Gtk.Justification.CENTER)
-        self.artist_label.set_max_width_chars(34)
+        self.artist_label.set_wrap(False)
+        self.artist_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.artist_label.set_justify(Gtk.Justification.LEFT)
+        self.artist_label.set_max_width_chars(36)
         self.artist_label.add_css_class("npv-artist")
         art.append(self.artist_label)
 
-        self.album_label = Gtk.Label(label="", xalign=0.5)
+        self.album_label = Gtk.Label(label="", xalign=0.0)
         self.album_label.set_hexpand(True)
-        self.album_label.set_ellipsize(3)
-        self.album_label.set_justify(Gtk.Justification.CENTER)
-        self.album_label.set_max_width_chars(34)
+        self.album_label.set_wrap(False)
+        self.album_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.album_label.set_justify(Gtk.Justification.LEFT)
+        self.album_label.set_max_width_chars(36)
         self.album_label.add_css_class("npv-album")
         art.append(self.album_label)
 
-        # Quality badges: format, bit depth, sample rate and bitrate on the
-        # first row; dynamic lossless / hi-res / DSD badges on the second.
-        # Two centred rows keep the chips tidy at both full and narrow widths,
-        # where a single row would overflow the artwork column.
+        # Quality badges remain left-aligned with the cover and labels.
         self.quality_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.quality_box.add_css_class("npv-quality")
-        self.quality_box.set_halign(Gtk.Align.CENTER)
+        self.quality_box.set_halign(Gtk.Align.START)
         self.quality_primary = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.quality_primary.set_halign(Gtk.Align.CENTER)
+        self.quality_primary.set_halign(Gtk.Align.START)
         self.quality_secondary = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.quality_secondary.set_halign(Gtk.Align.CENTER)
+        self.quality_secondary.set_halign(Gtk.Align.START)
         self.quality_box.append(self.quality_primary)
         self.quality_box.append(self.quality_secondary)
         self.quality_box.set_visible(False)
@@ -247,6 +253,11 @@ class NowPlayingView(Gtk.Box):
         self.lyrics_scroller.set_hexpand(True)
         self.lyrics_scroller.set_has_frame(False)
         self.lyrics_scroller.add_css_class("npv-lyrics-scroll")
+        scroll_ctrl = Gtk.EventControllerScroll(
+            flags=Gtk.EventControllerScrollFlags.VERTICAL
+        )
+        scroll_ctrl.connect("scroll", self._on_user_scroll)
+        self.lyrics_scroller.add_controller(scroll_ctrl)
 
         self.lyrics_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.lyrics_box.add_css_class("npv-lyrics-box")
@@ -486,15 +497,28 @@ class NowPlayingView(Gtk.Box):
             "Shuffle: On" if enabled else "Shuffle: Off"
         )
 
+    def set_width_density(self, width: int) -> None:
+        """Keep the divider left of centre while preserving lyrics space."""
+        self.art.set_size_request(280 if width <= 860 else 440, -1)
+
     def set_compact_height(self, compact: bool) -> None:
         """Drop the large artwork on short windows so lyrics and controls fit."""
         if compact == self._compact:
             return
         self._compact = compact
-        # Without the artwork the rule has nothing to divide, so it goes away
-        # and the lyrics use the full width.
-        self.art.set_visible(not compact)
-        self.divider.set_visible(not compact)
+        # Keep the fixed-left song info visible even in compact windows;
+        # shrink the artwork and hide secondary metadata instead.
+        self.cover.set_size_request(120 if compact else 300, 120 if compact else 300)
+        self.album_label.set_visible(not compact)
+        if compact:
+            self.quality_box.set_visible(False)
+        else:
+            has_quality = any(
+                row.get_first_child() is not None
+                for row in (self.quality_primary, self.quality_secondary)
+            )
+            self.quality_box.set_visible(has_quality)
+        self.divider.set_visible(True)
 
     # ------------------------------------------------------------------
     # Lyrics rendering
@@ -626,14 +650,57 @@ class NowPlayingView(Gtk.Box):
         if self._scroll_source is None:
             self._scroll_source = GLib.idle_add(self._scroll_to_active)
 
+    def _on_user_scroll(
+        self, _ctrl: Gtk.EventControllerScroll, _dx: float, _dy: float
+    ) -> bool:
+        # Give the user a short window to browse other lyrics without the
+        # automatic scroll fighting their gesture.
+        self._manual_scroll_until = time.monotonic() + 2.5
+        self._cancel_scroll_anim()
+        return False
+
+    def _cancel_scroll_anim(self) -> None:
+        if self._scroll_anim is not None:
+            GLib.source_remove(self._scroll_anim)
+            self._scroll_anim = None
+
     def _scroll_to_active(self) -> bool:
         self._scroll_source = None
+        if time.monotonic() < self._manual_scroll_until:
+            return GLib.SOURCE_REMOVE
         index = self._pending_line
-        if 0 <= index < len(self._line_labels) and self.lyrics_scroller.get_mapped():
-            label = self._line_labels[index]
-            allocation = label.get_allocation()
-            adjustment = self.lyrics_scroller.get_vadjustment()
-            target = allocation.y + allocation.height / 2 - adjustment.get_page_size() / 2
-            upper = max(0.0, adjustment.get_upper() - adjustment.get_page_size())
-            adjustment.set_value(max(0.0, min(target, upper)))
+        if not 0 <= index < len(self._line_labels) or not self.lyrics_scroller.get_mapped():
+            return GLib.SOURCE_REMOVE
+        label = self._line_labels[index]
+        allocation = label.get_allocation()
+        adjustment = self.lyrics_scroller.get_vadjustment()
+        target = allocation.y + allocation.height / 2 - adjustment.get_page_size() / 2
+        upper = max(0.0, adjustment.get_upper() - adjustment.get_page_size())
+        target = max(0.0, min(target, upper))
+        start_value = adjustment.get_value()
+        if abs(target - start_value) < 1.0:
+            return GLib.SOURCE_REMOVE
+        settings = Gtk.Settings.get_default()
+        animate = bool(settings.get_property("gtk-enable-animations")) if settings else True
+        if not animate:
+            adjustment.set_value(target)
+            return GLib.SOURCE_REMOVE
+
+        self._cancel_scroll_anim()
+        start_time = time.monotonic()
+        duration = 0.24
+
+        def _tick() -> bool:
+            if time.monotonic() < self._manual_scroll_until:
+                self._scroll_anim = None
+                return GLib.SOURCE_REMOVE
+            progress = min(1.0, (time.monotonic() - start_time) / duration)
+            eased = 1.0 - (1.0 - progress) ** 3
+            adjustment.set_value(start_value + (target - start_value) * eased)
+            if progress >= 1.0:
+                self._scroll_anim = None
+                return GLib.SOURCE_REMOVE
+            return GLib.SOURCE_CONTINUE
+
+        self._scroll_anim = GLib.timeout_add(16, _tick)
         return GLib.SOURCE_REMOVE

@@ -97,6 +97,20 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS listening_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    track_id INTEGER,
+    track_title TEXT NOT NULL,
+    artist_name TEXT NOT NULL,
+    album_title TEXT NOT NULL,
+    seconds REAL NOT NULL DEFAULT 0.0,
+    qualified INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_listening_qualified ON listening_sessions(qualified);
+
 CREATE TABLE IF NOT EXISTS scan_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     last_scan_at TEXT,

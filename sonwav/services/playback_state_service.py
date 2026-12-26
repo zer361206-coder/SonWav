@@ -94,7 +94,7 @@ class PlaybackStateService:
         if self._restoring:
             return
         current = self.queue_service.get_current_track()
-        queue_tracks = self.queue_service.get_tracks()
+        queue_tracks = self.queue_service.get_display_tracks()
         if current is None:
             position = 0.0
             duration = 0.0
@@ -114,7 +114,7 @@ class PlaybackStateService:
 
         payload = {
             "track_id": track_id,
-            "queue_index": self.queue_service.get_current_index(),
+            "queue_index": self.queue_service.get_current_display_position(),
             "position": round(position, 3),
             "duration": round(duration, 3),
             "shuffle": bool(self.playback.shuffle),
@@ -219,16 +219,6 @@ class PlaybackStateService:
                 if snapshot is not None
                 else self.playback.repeat
             )
-            self.playback.set_shuffle(shuffle)
-            self.playback.set_repeat(repeat)
-
-            tracks = self.queue_service.get_tracks()
-            if not tracks:
-                self.queue_service.set_current_index(-1)
-                self.playback.stop()
-                self._last_position = 0.0
-                return RestoreResult(None, 0.0, 0.0, -1, shuffle, repeat)
-
             saved_track_id: int | None = None
             saved_index = 0
             saved_position = 0.0
@@ -251,10 +241,30 @@ class PlaybackStateService:
                         if isinstance(tid, (int, float))
                     ]
 
+            saved_order: list[int] | None = None
+            if shuffle and saved_queue_ids:
+                id_to_index = {
+                    track.id: index
+                    for index, track in enumerate(self.queue_service.get_tracks())
+                }
+                saved_order = [
+                    id_to_index[tid] for tid in saved_queue_ids if tid in id_to_index
+                ]
+            self.queue_service.set_shuffle(shuffle, order=saved_order)
+            self.playback.set_shuffle(shuffle)
+            self.playback.set_repeat(repeat)
+
+            tracks = self.queue_service.get_display_tracks()
+            if not tracks:
+                self.queue_service.set_display_index(-1)
+                self.playback.stop()
+                self._last_position = 0.0
+                return RestoreResult(None, 0.0, 0.0, -1, shuffle, repeat)
+
             # Without a recorded track (first run, or playback was idle when
             # the app closed) keep the saved queue visible but stay idle.
             if snapshot is None or saved_track_id is None:
-                self.queue_service.set_current_index(-1)
+                self.queue_service.set_display_index(-1)
                 self.playback.stop()
                 self._last_position = 0.0
                 return RestoreResult(None, 0.0, 0.0, -1, shuffle, repeat)
@@ -283,13 +293,13 @@ class PlaybackStateService:
 
             chosen_index = self._find_valid_index(tracks, target_index)
             if chosen_index is None:
-                self.queue_service.set_current_index(-1)
+                self.queue_service.set_display_index(-1)
                 self.playback.stop()
                 self._last_position = 0.0
                 return RestoreResult(None, 0.0, 0.0, -1, shuffle, repeat)
 
             chosen = tracks[chosen_index]
-            self.queue_service.set_current_index(chosen_index)
+            self.queue_service.set_display_index(chosen_index)
             same_track = chosen.id == saved_track_id
             position = (
                 self._clamp_position(chosen, saved_position)
@@ -297,7 +307,7 @@ class PlaybackStateService:
                 else 0.0
             )
             if not self.playback.restore_paused(chosen, position):
-                self.queue_service.set_current_index(-1)
+                self.queue_service.set_display_index(-1)
                 self.playback.stop()
                 self._last_position = 0.0
                 return RestoreResult(None, 0.0, 0.0, -1, shuffle, repeat)
@@ -322,15 +332,16 @@ class PlaybackStateService:
         state = self.playback.state
         current = self.queue_service.get_current_track()
         current_id = current.id if current is not None else None
-        previous_index = self.queue_service.get_current_index()
-        previous_tracks = self.queue_service.get_tracks()
+        previous_index = self.queue_service.get_current_display_position()
+        previous_tracks = self.queue_service.get_display_tracks()
         was_active = state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
 
         self._restoring = True
         try:
             self.queue_service.load()
-            fresh = self.queue_service.get_tracks()
             shuffle = self.playback.shuffle
+            self.queue_service.set_shuffle(shuffle)
+            fresh = self.queue_service.get_display_tracks()
             repeat = self.playback.repeat
             position = self._last_position
 
@@ -347,7 +358,7 @@ class PlaybackStateService:
                     current_index is not None
                     and Path(fresh[current_index].path).is_file()
                 ):
-                    self.queue_service.set_current_index(current_index)
+                    self.queue_service.set_display_index(current_index)
                     if was_active or state == PlaybackState.STOPPED:
                         return None
                     return RestoreResult(
@@ -363,7 +374,7 @@ class PlaybackStateService:
                 if not was_active:
                     return None
                 if not fresh:
-                    self.queue_service.set_current_index(-1)
+                    self.queue_service.set_display_index(-1)
                     self.playback.stop()
                     self._last_position = 0.0
                     return RestoreResult(None, 0.0, 0.0, -1, shuffle, repeat)
@@ -371,12 +382,12 @@ class PlaybackStateService:
             if state == PlaybackState.STOPPED:
                 # Playback was stopped explicitly: a missing current track
                 # becomes a safe idle state instead of starting a new track.
-                self.queue_service.set_current_index(-1)
+                self.queue_service.set_display_index(-1)
                 self._last_position = 0.0
                 return RestoreResult(None, 0.0, 0.0, -1, shuffle, repeat)
 
             if not fresh:
-                self.queue_service.set_current_index(-1)
+                self.queue_service.set_display_index(-1)
                 self.playback.stop()
                 self._last_position = 0.0
                 return RestoreResult(None, 0.0, 0.0, -1, shuffle, repeat)
@@ -406,17 +417,17 @@ class PlaybackStateService:
                 )
                 chosen_index = self._find_valid_index(fresh, start)
             if chosen_index is None:
-                self.queue_service.set_current_index(-1)
+                self.queue_service.set_display_index(-1)
                 self.playback.stop()
                 self._last_position = 0.0
                 return RestoreResult(None, 0.0, 0.0, -1, shuffle, repeat)
 
             chosen = fresh[chosen_index]
-            self.queue_service.set_current_index(chosen_index)
+            self.queue_service.set_display_index(chosen_index)
             same_track = chosen.id == current_id
             restore_position = self._clamp_position(chosen, position) if same_track else 0.0
             if not self.playback.restore_paused(chosen, restore_position):
-                self.queue_service.set_current_index(-1)
+                self.queue_service.set_display_index(-1)
                 self.playback.stop()
                 self._last_position = 0.0
                 return RestoreResult(None, 0.0, 0.0, -1, shuffle, repeat)

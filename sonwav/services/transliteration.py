@@ -56,7 +56,7 @@ def _ensure_converters() -> None:
     with _load_lock:
         if _import_checked:
             return
-        # The .deb ships the optional transliteration libraries inside
+        # The AppImage bundles the optional transliteration libraries inside
         # sonwav/vendor so romaji/pinyin/romaja work offline on systems where
         # they are not installed system-wide. Prefer system packages if present.
         vendor = str(Path(__file__).resolve().parent.parent / "vendor")

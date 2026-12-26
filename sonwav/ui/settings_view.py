@@ -8,7 +8,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gio, GLib, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from sonwav.config import AppConfig
 from sonwav.database.db import Database, FolderEntry
@@ -75,6 +75,7 @@ class SettingsView(Gtk.ScrolledWindow):
         on_volume_default_changed: Callable[[float], None],
         on_crossfade_changed: Callable[[float], None],
         on_crossfade_enabled_changed: Callable[[bool], None],
+        on_accent_changed: Callable[[str | None], None],
         on_toast: Callable[[str], None],
         on_app_data_removed: Callable[[], None],
         get_parent_window: Callable[[], Gtk.Window | None],
@@ -89,6 +90,7 @@ class SettingsView(Gtk.ScrolledWindow):
         self._on_volume_default_changed = on_volume_default_changed
         self._on_crossfade_changed = on_crossfade_changed
         self._on_crossfade_enabled_changed = on_crossfade_enabled_changed
+        self._on_accent_changed = on_accent_changed
         self._on_toast = on_toast
         self._on_app_data_removed = on_app_data_removed
         self._get_parent_window = get_parent_window
@@ -205,6 +207,48 @@ class SettingsView(Gtk.ScrolledWindow):
         )
         self.theme_row.connect("notify::selected", self._on_theme_selected)
         gen_group.add(self.theme_row)
+
+        accent_row = action_row(
+            "Custom accent color",
+            "Choose a preset or pick any colour, independent of Light/Dark mode",
+        )
+        self.accent_system_btn = Gtk.Button(label="System")
+        self.accent_system_btn.add_css_class("flat")
+        self.accent_system_btn.set_tooltip_text("Use the system accent colour")
+        self.accent_system_btn.connect("clicked", lambda _b: self._set_accent(""))
+        accent_row.add_suffix(self.accent_system_btn)
+
+        self.accent_picker = Gtk.ColorDialogButton(
+            dialog=Gtk.ColorDialog(title="Choose accent colour")
+        )
+        self.accent_picker.set_tooltip_text("Pick a custom accent colour")
+        self.accent_picker.connect("notify::rgba", self._on_accent_picked)
+        accent_row.add_suffix(self.accent_picker)
+        gen_group.add(accent_row)
+
+        presets_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        presets_box.set_valign(Gtk.Align.CENTER)
+        for hex_color in (
+            "#8b5cf6", "#3b82f6", "#06b6d4", "#10b981",
+            "#f59e0b", "#ec4899", "#ef4444",
+        ):
+            swatch = Gtk.Button()
+            swatch.add_css_class("accent-swatch")
+            swatch.set_tooltip_text(hex_color)
+            provider = Gtk.CssProvider()
+            provider.load_from_data(
+                f".accent-swatch {{ background-color: {hex_color}; }}".encode()
+            )
+            swatch.get_style_context().add_provider(
+                provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+            swatch.connect(
+                "clicked", lambda _b, value=hex_color: self._set_accent(value)
+            )
+            presets_box.append(swatch)
+        presets_row = action_row("Accent presets", "Quick colour choices")
+        presets_row.add_suffix(presets_box)
+        gen_group.add(presets_row)
 
         self.close_row = Adw.ComboRow(
             title="Behavior on close",
@@ -362,6 +406,7 @@ class SettingsView(Gtk.ScrolledWindow):
             self.close_row.set_selected(1 if close_val == "background" else 0)
 
             self.default_vol_scale.set_value(self.config.get_float("default_volume", 0.8))
+            self._sync_accent_picker()
 
             crossfade = self.config.get_float("crossfade_seconds", 1.0)
             self.crossfade_row.set_value(max(1.0, min(5.0, crossfade)))
@@ -553,6 +598,40 @@ class SettingsView(Gtk.ScrolledWindow):
     def _on_autoscan_toggled(self, sw: Gtk.Switch, _pspec: object) -> None:
         if not self._suppress_switches:
             self.config.set_bool("auto_scan_on_startup", sw.get_active())
+
+    def _sync_accent_picker(self) -> None:
+        raw = self.config.get_str("custom_accent").strip()
+        rgba = Gdk.RGBA()
+        previous = self._suppress_switches
+        self._suppress_switches = True
+        try:
+            if raw and rgba.parse(raw):
+                self.accent_picker.set_rgba(rgba)
+                self.accent_system_btn.set_sensitive(True)
+            else:
+                default = Gdk.RGBA()
+                default.parse("#8b5cf6")
+                self.accent_picker.set_rgba(default)
+                self.accent_system_btn.set_sensitive(False)
+        finally:
+            self._suppress_switches = previous
+
+    def _set_accent(self, hex_color: str) -> None:
+        if self._suppress_switches:
+            return
+        self._on_accent_changed(hex_color or None)
+        self._sync_accent_picker()
+
+    def _on_accent_picked(self, button: Gtk.ColorDialogButton, _pspec: object) -> None:
+        if self._suppress_switches:
+            return
+        rgba = button.get_rgba()
+        hex_color = (
+            f"#{round(rgba.red * 255):02x}"
+            f"{round(rgba.green * 255):02x}"
+            f"{round(rgba.blue * 255):02x}"
+        )
+        self._set_accent(hex_color)
 
     def _on_theme_selected(self, row: Adw.ComboRow, _pspec: object) -> None:
         if self._suppress_switches:

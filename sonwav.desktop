@@ -2,7 +2,7 @@
 Type=Application
 Name=SonWav
 Comment=Offline Linux Music Player
-Exec=sonwav
+Exec=AppRun
 Icon=io.github.sonwav.Player
 Terminal=false
 Categories=AudioVideo;Audio;Player;

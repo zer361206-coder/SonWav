@@ -8,11 +8,12 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Gtk
 
 SIDEBAR_ITEMS: list[tuple[str, str, str]] = [
-    ("library", "Library", "library-music-symbolic"),
+    ("library", "Library", "folder-music-symbolic"),
     ("albums", "Albums", "media-optical-symbolic"),
     ("artists", "Artists", "avatar-default-symbolic"),
     ("playlists", "Playlists", "playlist-symbolic"),
     ("queue", "Queue", "view-list-symbolic"),
+    ("stats", "Listening Stats", "audio-speakers-symbolic"),
     ("settings", "Settings", "emblem-system-symbolic"),
 ]
 

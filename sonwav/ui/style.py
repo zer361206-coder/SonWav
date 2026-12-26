@@ -167,6 +167,10 @@ headerbar {
   background-color: @sw_accent_soft;
 }
 
+.sidebar-icon {
+  color: alpha(@window_fg_color, 0.85);
+}
+
 .sidebar-indicator {
   background-color: @accent_bg_color;
   border-radius: 999px;
@@ -626,6 +630,7 @@ listview.track-list > .track-row:selected {
 }
 
 .npv-line-block {
+  padding: 2px 26px;
   transition: opacity 160ms ease-out;
 }
 
@@ -633,7 +638,8 @@ listview.track-list > .track-row:selected {
   font-family: "Rubik", sans-serif;
   font-size: 1.30em;
   color: @sw_muted;
-  transition: color 160ms ease-out;
+  transform-origin: center;
+  transition: color 160ms ease-out, transform 220ms cubic-bezier(0.22, 0.61, 0.36, 1);
 }
 
 .npv-line-plain {
@@ -650,6 +656,7 @@ listview.track-list > .track-row:selected {
 .npv-line-block.active .npv-line {
   color: @window_fg_color;
   font-weight: 600;
+  transform: scale(1.06);
 }
 
 .npv-line-block.active .npv-transliteration {
@@ -772,6 +779,75 @@ listview.track-list > .track-row:selected {
 .reduce-motion .track-row,
 .reduce-motion .track-title,
 .reduce-motion .npv-transliteration {
+  transition: none;
+}
+
+/* ------------------------------------------------------------------ */
+/* v0.1.4: quick menu, custom accent swatches, listening stats        */
+/* ------------------------------------------------------------------ */
+.quick-menu-box {
+  padding: 6px;
+  min-width: 160px;
+}
+
+.quick-menu-item {
+  min-height: 34px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  font-size: 0.92em;
+  transition: background-color 140ms ease-out, color 140ms ease-out;
+}
+
+.quick-menu-item:hover {
+  background-color: @sw_accent_soft;
+  color: @accent_color;
+}
+
+.accent-swatch {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid @sw_hairline;
+  transition: transform 140ms ease-out;
+}
+
+.accent-swatch:hover {
+  transform: scale(1.12);
+}
+
+.stats-page {
+  min-width: 0;
+}
+
+.stats-card {
+  background-color: @sw_surface;
+  border: 1px solid @sw_hairline;
+  border-radius: 12px;
+  padding: 16px 18px;
+}
+
+.stats-label {
+  font-size: 0.82em;
+  color: @sw_muted;
+}
+
+.stats-value {
+  font-family: "Rubik", sans-serif;
+  font-size: 1.55em;
+  font-weight: 700;
+  color: @window_fg_color;
+}
+
+.reduce-motion .npv-line {
+  transition: none;
+}
+
+.reduce-motion .npv-line-block.active .npv-line {
+  transform: none;
+}
+
+.reduce-motion .accent-swatch {
   transition: none;
 }
 """

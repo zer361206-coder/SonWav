@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 # Bumped when album grouping changes so the next incremental scan reparses old
 # rows once instead of leaving them in the previous grouping.
-_SCAN_VERSION = "2"
+_SCAN_VERSION = "3"
 _SCAN_VERSION_KEY = "library_scan_version"
 
 
@@ -343,46 +343,49 @@ class LibraryScanner:
 
     @staticmethod
     def _resolve_album_grouping(records: list[_FileRecord]) -> None:
-        """Resolve Album Artist using tags first, then folder-level fallback."""
-        group_artists: dict[tuple[str, str], set[str]] = {}
-        for rec in records:
-            if rec.album_artist_explicit:
-                continue
-            folder = str(rec.path.parent)
-            group_key = (normalize_group_key(rec.album or "Unknown Album"), folder)
-            artist_key = normalize_group_key(rec.artist or "Unknown Artist")
-            group_artists.setdefault(group_key, set()).add(artist_key)
+        """Resolve one album artist per normalized Album Name.
+
+        v0.1.4 groups same-name albums into a single entry even when track or
+        Album Artist tags differ, using "Various Artists" for multi-artist
+        releases. An explicit, consistent Album Artist tag is still honoured.
+        """
+        resolved: dict[str, set[str]] = {}
+        explicit_names: dict[str, set[str]] = {}
 
         for rec in records:
+            key = normalize_group_key(rec.album or "Unknown Album")
+            explicit = ""
             if rec.meta is not None:
-                raw_album_artist = rec.meta.album_artist.strip()
-                if raw_album_artist:
-                    rec.album_artist = raw_album_artist
-                    rec.album_artist_explicit = True
-                elif rec.meta.compilation:
-                    rec.album_artist = "Various Artists"
-                    rec.album_artist_explicit = True
-                else:
-                    folder = str(rec.path.parent)
-                    group_key = (normalize_group_key(rec.album or "Unknown Album"), folder)
-                    if len(group_artists.get(group_key, set())) > 1:
-                        rec.album_artist = "Various Artists"
-                    else:
-                        rec.album_artist = rec.artist
-                    rec.album_artist_explicit = False
-                continue
+                explicit = rec.meta.album_artist.strip()
+                if not explicit and rec.meta.compilation:
+                    explicit = "Various Artists"
+            elif rec.album_artist_explicit:
+                explicit = rec.album_artist.strip()
+            artist_name = explicit or rec.artist or "Unknown Artist"
+            resolved.setdefault(key, set()).add(normalize_group_key(artist_name))
+            if explicit:
+                explicit_names.setdefault(key, set()).add(explicit)
 
-            if rec.album_artist_explicit:
-                rec.album_artist = rec.album_artist or rec.artist
+        for rec in records:
+            key = normalize_group_key(rec.album or "Unknown Album")
+            explicit = ""
+            if rec.meta is not None:
+                explicit = rec.meta.album_artist.strip()
+                if not explicit and rec.meta.compilation:
+                    explicit = "Various Artists"
+            elif rec.album_artist_explicit:
+                explicit = rec.album_artist.strip()
+
+            candidates = explicit_names.get(key) or resolved.get(key) or set()
+            if explicit and len(explicit_names.get(key, set())) == 1:
+                rec.album_artist = next(iter(explicit_names[key]))
+                rec.album_artist_explicit = True
+            elif len(candidates) > 1 or len(resolved.get(key, set())) > 1:
+                rec.album_artist = "Various Artists"
                 rec.album_artist_explicit = True
             else:
-                folder = str(rec.path.parent)
-                group_key = (normalize_group_key(rec.album or "Unknown Album"), folder)
-                if len(group_artists.get(group_key, set())) > 1:
-                    rec.album_artist = "Various Artists"
-                else:
-                    rec.album_artist = rec.artist
-                rec.album_artist_explicit = False
+                rec.album_artist = explicit or rec.artist or "Unknown Artist"
+                rec.album_artist_explicit = bool(explicit)
 
     def _apply_records(
         self,

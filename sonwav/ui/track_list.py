@@ -10,13 +10,13 @@ from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango
 
 from sonwav.models import Track
 from sonwav.ui.animations import restart_animation
-from sonwav.ui.widgets import PlaybackIndicator, flat_icon_button
+from sonwav.ui.widgets import PlaybackIndicator
 from sonwav.utils.file_utils import format_file_size
 from sonwav.utils.time_utils import format_duration
 
 _INDICATOR_WIDTH = 24
 _DURATION_WIDTH = 56
-_ACTIONS_WIDTH = 84
+_ACTIONS_WIDTH = 28
 
 
 class TrackItem(GObject.Object):
@@ -91,17 +91,61 @@ class TrackRow(Gtk.Box):
         actions.set_size_request(_ACTIONS_WIDTH, -1)
         actions.set_halign(Gtk.Align.END)
 
-        self.play_button = flat_icon_button("media-playback-start-symbolic", "Play from here")
-        self.play_button.connect("clicked", lambda _b: self._on_play(self))
-        self.queue_button = flat_icon_button("list-add-symbolic", "Add to queue")
-        self.queue_button.connect("clicked", lambda _b: self._on_enqueue(self))
-        self.playlist_button = flat_icon_button("playlist-symbolic", "Add to playlist")
-        self.playlist_button.connect("clicked", lambda _b: self._on_add_to_playlist(self))
-
-        actions.append(self.play_button)
-        actions.append(self.queue_button)
-        actions.append(self.playlist_button)
+        self.menu_hint = Gtk.Image.new_from_icon_name("view-more-symbolic")
+        self.menu_hint.add_css_class("dim-label")
+        self.menu_hint.set_valign(Gtk.Align.CENTER)
+        self.menu_hint.set_tooltip_text("Track actions")
+        actions.append(self.menu_hint)
         content.append(actions)
+
+        # Right-click on the row opens this quick menu containing the three
+        # track actions.
+        self.quick_popover = Gtk.Popover()
+        self.quick_popover.set_parent(self)
+        self.quick_popover.add_css_class("track-quick-menu")
+        menu_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        menu_box.add_css_class("quick-menu-box")
+        for label_text, callback in (
+            ("Play", self._on_play),
+            ("Add to Queue", self._on_enqueue),
+            ("Add to Playlist", self._on_add_to_playlist),
+        ):
+            item = Gtk.Button(label=label_text)
+            item.add_css_class("flat")
+            item.add_css_class("quick-menu-item")
+            child = item.get_child()
+            if child is not None:
+                child.set_halign(Gtk.Align.START)
+            item.connect(
+                "clicked",
+                lambda _b, cb=callback: (cb(self), self.close_quick_menu()),
+            )
+            menu_box.append(item)
+        self.quick_popover.set_child(menu_box)
+
+        right_click = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
+        right_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        right_click.connect("pressed", self._on_right_click)
+        self.add_controller(right_click)
+
+    def _on_right_click(
+        self,
+        _gesture: Gtk.GestureClick,
+        _n_press: int,
+        x: float,
+        y: float,
+    ) -> bool:
+        if self.track is None:
+            return False
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        self.quick_popover.set_pointing_to(rect)
+        self.quick_popover.popup()
+        return True
+
+    def close_quick_menu(self) -> None:
+        if self.quick_popover.is_visible():
+            self.quick_popover.popdown()
 
     def bind(self, track: Track, position: int) -> None:
         self.track = track
@@ -121,6 +165,7 @@ class TrackRow(Gtk.Box):
         )
 
     def unbind(self) -> None:
+        self.close_quick_menu()
         self.track = None
         self._selected = False
         self._updating_selection = True

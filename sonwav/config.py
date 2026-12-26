@@ -17,6 +17,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "auto_remove_missing": "0",
     "default_volume": "0.8",
     "theme": "system",
+    "custom_accent": "",
     "auto_scan_on_startup": "0",
     "close_behavior": "stop",
     "crossfade_seconds": "1.0",

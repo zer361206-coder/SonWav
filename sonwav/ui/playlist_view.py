@@ -182,7 +182,9 @@ class QueueView(Gtk.Box):
             row.unbind()
 
     def _on_row_activated(self, _view: Gtk.ListView, position: int) -> None:
-        self._on_play_index(position)
+        track_index = self.queue_service.track_index_at_display(position)
+        if track_index is not None:
+            self._on_play_index(track_index)
 
     # ------------------------------------------------------------------
     # Public API
@@ -204,9 +206,9 @@ class QueueView(Gtk.Box):
 
     def refresh(self) -> None:
         self._dirty = False
-        tracks = self.queue_service.get_tracks()
+        tracks = self.queue_service.get_display_tracks()
         ids = [track.id for track in tracks]
-        self._current_index = self.queue_service.get_current_index()
+        self._current_index = self.queue_service.get_current_display_position()
         if ids != self._loaded_ids:
             self._loaded_ids = ids
             self._load_token += 1
@@ -251,7 +253,7 @@ class QueueView(Gtk.Box):
         restart_animation(self.header, "header-enter")
 
     def _remove_at(self, idx: int) -> None:
-        self.queue_service.remove_at(idx)
+        self.queue_service.remove_display_at(idx)
         self.refresh()
         self._on_queue_changed()
 

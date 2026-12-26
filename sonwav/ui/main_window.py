@@ -9,12 +9,14 @@ import gi
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, GLib, GObject, Gtk, Pango
+from gi.repository import Adw, Gdk, GLib, GObject, Gtk
 
 from sonwav.config import APP_NAME, AppConfig
 from sonwav.database.db import Database
 from sonwav.models import Album, Artist, Track
 from sonwav.services.library_scanner import LibraryScanner, ScanProgress
+from sonwav.services.listening_stats_service import ListeningStatsService
+from sonwav.services.theme_service import ThemeService
 from sonwav.services.lyrics_service import LyricsService
 from sonwav.services.playback_service import PlaybackService, PlaybackState
 from sonwav.services.playback_state_service import PlaybackStateService, RestoreResult
@@ -22,6 +24,7 @@ from sonwav.services.playlist_service import PlaylistService
 from sonwav.services.queue_service import QueueService
 from sonwav.ui.animations import restart_animation
 from sonwav.ui.detail_view import CollectionDetailView
+from sonwav.ui.listening_stats_view import ListeningStatsView
 from sonwav.ui.now_playing_bar import NowPlayingBar
 from sonwav.ui.now_playing_view import NowPlayingView
 from sonwav.ui.playlist_view import PlaylistsView, QueueView
@@ -32,8 +35,7 @@ from sonwav.ui.widgets import CoverArt, action_row
 
 logger = logging.getLogger(__name__)
 
-_LOADING_PHASE1_MS = 3400
-_LOADING_PHASE2_MS = 2400
+_LOADING_PHASE1_MS = 2600
 _ALBUM_BROWSER_SORTS: tuple[tuple[str, str], ...] = (
     ("title", "Title"),
     ("artist", "Artist"),
@@ -66,10 +68,6 @@ def _breakpoint_orientation(value: Gtk.Orientation) -> GObject.Value:
     return GObject.Value(Gtk.Orientation.__gtype__, value)
 
 
-def _breakpoint_ellipsize(value: object) -> GObject.Value:
-    return GObject.Value(Pango.EllipsizeMode.__gtype__, value)
-
-
 
 
 class MainWindow(Adw.ApplicationWindow):
@@ -97,7 +95,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.playback = playback_service
         self._on_quit_requested = on_quit_requested
         self.lyrics_service = LyricsService()
-        self._fullscreen_active = False
+        self._immersive_active = False
         self._size_poll_source: int | None = None
         self._loading_source: int | None = None
         self._loading_phase = 0
@@ -111,6 +109,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.playback_state = PlaybackStateService(
             db, queue_service, playback_service
         )
+        self.theme_service = ThemeService(config)
+        self.listening_stats = ListeningStatsService(db)
 
         self.toast_overlay = Adw.ToastOverlay()
         root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -206,7 +206,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.queue_view = QueueView(
             queue_service=self.queue_service,
-            on_play_index=self.playback.play_index,
+            on_play_index=self._play_queue_index,
             on_queue_changed=self._on_queue_changed,
         )
         self.stack.add_named(self.queue_view, "queue")
@@ -221,11 +221,15 @@ class MainWindow(Adw.ApplicationWindow):
             on_volume_default_changed=self._on_volume_changed,
             on_crossfade_changed=self.playback.set_crossfade,
             on_crossfade_enabled_changed=self.playback.set_crossfade_enabled,
+            on_accent_changed=self.theme_service.set_accent,
             on_toast=self.show_toast,
             on_app_data_removed=self._on_quit_requested,
             get_parent_window=lambda: self,
         )
         self.stack.add_named(self.settings_view, "settings")
+
+        self.stats_view = ListeningStatsView(self.listening_stats)
+        self.stack.add_named(self.stats_view, "stats")
 
         middle_box.append(self.stack)
 
@@ -298,6 +302,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.playback.on_position_updated = self._on_position_updated
         self.playback.on_error = self.show_toast
 
+        self.theme_service.apply()
         self.playback.set_crossfade(self.config.get_float("crossfade_seconds", 1.0))
         self.playback.set_crossfade_enabled(
             self.config.get_bool("crossfade_enabled")
@@ -320,75 +325,42 @@ class MainWindow(Adw.ApplicationWindow):
     def _build_loading_view(self) -> Gtk.Widget:
         stack = Gtk.Stack()
         stack.add_css_class("loading-screen")
-        stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
-        settings = Gtk.Settings.get_default()
-        animations = bool(settings.get_property("gtk-enable-animations")) if settings else True
-        stack.set_transition_duration(600 if animations else 0)
         stack.set_hexpand(True)
         stack.set_vexpand(True)
 
-        phase1 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22)
-        phase1.add_css_class("loading-phase")
-        phase1.set_halign(Gtk.Align.CENTER)
-        phase1.set_valign(Gtk.Align.CENTER)
-        phase1.set_hexpand(True)
-        phase1.set_vexpand(True)
+        phase = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22)
+        phase.add_css_class("loading-phase")
+        phase.set_halign(Gtk.Align.CENTER)
+        phase.set_valign(Gtk.Align.CENTER)
+        phase.set_hexpand(True)
+        phase.set_vexpand(True)
 
         logo_path = Path(__file__).resolve().parent.parent / "assets" / "sonwav-logo.png"
         logo = Gtk.Picture.new_for_filename(str(logo_path))
         logo.set_content_fit(Gtk.ContentFit.CONTAIN)
         logo.set_size_request(104, 104)
         logo.set_halign(Gtk.Align.CENTER)
-        phase1.append(logo)
+        phase.append(logo)
 
         self.loading_spinner = Gtk.Spinner()
         self.loading_spinner.add_css_class("loading-spinner")
         self.loading_spinner.set_size_request(36, 36)
         self.loading_spinner.set_halign(Gtk.Align.CENTER)
-        phase1.append(self.loading_spinner)
-        stack.add_named(phase1, "phase1")
-
-        phase2 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        phase2.add_css_class("loading-phase")
-        phase2.set_halign(Gtk.Align.CENTER)
-        phase2.set_valign(Gtk.Align.CENTER)
-        phase2.set_hexpand(True)
-        phase2.set_vexpand(True)
-
-        title = Gtk.Label(label="enjoy your music")
-        title.add_css_class("loading-title")
-        title.set_justify(Gtk.Justification.CENTER)
-        phase2.append(title)
-        stack.add_named(phase2, "phase2")
-
-        stack.set_visible_child_name("phase1")
+        phase.append(self.loading_spinner)
+        stack.add_named(phase, "phase")
+        stack.set_visible_child_name("phase")
         self.loading_stack = stack
         return stack
 
     def _begin_loading(self) -> None:
         self._loading_phase = 1
         self.app_stack.set_visible_child_name("loading")
-        self.loading_stack.set_visible_child_name("phase1")
         self.loading_spinner.start()
         self._loading_source = GLib.timeout_add(
-            _LOADING_PHASE1_MS, self._enter_loading_phase2
+            _LOADING_PHASE1_MS, self._finish_loading
         )
-        # The splash's first phase always performs an async incremental scan.
-        # The scanner runs on a worker thread, so slow libraries never block
-        # the spinner or the main loop.
+        # The splash always performs an async incremental scan.
         self.start_library_scan(startup=True)
-
-    def _enter_loading_phase2(self) -> bool:
-        self._loading_source = None
-        if self._loading_phase != 1:
-            return GLib.SOURCE_REMOVE
-        self._loading_phase = 2
-        self.loading_spinner.stop()
-        self.loading_stack.set_visible_child_name("phase2")
-        self._loading_source = GLib.timeout_add(
-            _LOADING_PHASE2_MS, self._finish_loading
-        )
-        return GLib.SOURCE_REMOVE
 
     def _finish_loading(self) -> bool:
         self._loading_source = None
@@ -460,7 +432,6 @@ class MainWindow(Adw.ApplicationWindow):
             (self.now_playing_view.cover, "width-request", _breakpoint_int(220)),
             (self.now_playing_view.cover, "height-request", _breakpoint_int(220)),
             (self.now_playing_view.art, "width-request", _breakpoint_int(280)),
-            (self.now_playing_view.title_label, "ellipsize", _breakpoint_ellipsize(Pango.EllipsizeMode.NONE)),
         ]
         compact = fullscreen_narrow + [
             (bar.shuffle_btn, "visible", _breakpoint_bool(False)),
@@ -507,6 +478,8 @@ class MainWindow(Adw.ApplicationWindow):
             self.playlists_view.refresh()
         elif page == "settings":
             self.settings_view.refresh()
+        elif page == "stats":
+            self.stats_view.refresh()
 
         target = self.stack.get_child_by_name(page)
         if target is None:
@@ -681,7 +654,9 @@ class MainWindow(Adw.ApplicationWindow):
             )
 
     def _play_tracks(self, tracks: list[Track], start_index: int) -> None:
-        track = self.queue_service.set_queue(tracks, start_index)
+        track = self.queue_service.set_queue(
+            tracks, start_index, shuffle=self.playback.shuffle
+        )
         if track:
             self.playback.play_track(track)
         self._save_playback_state_if_ready()
@@ -696,6 +671,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.show_toast(f"Added '{track.title}' to queue.")
 
     def _on_queue_changed(self) -> None:
+        self._sync_now_playing()
         self._save_playback_state_if_ready()
 
     # ------------------------------------------------------------------
@@ -852,12 +828,19 @@ class MainWindow(Adw.ApplicationWindow):
         self.queue_view.refresh_if_visible()
 
     def _on_playback_state_changed(self, state: PlaybackState) -> None:
+        position, _duration = self.playback.get_position_duration()
+        self.listening_stats.on_state_changed(
+            state, self.queue_service.get_current_track(), position
+        )
         self.playback_state.on_state_changed(state)
         self.now_playing_bar.set_state(state)
         self.now_playing_view.set_state(state)
         self._sync_now_playing()
 
     def _on_playback_track_changed(self, track: Track | None) -> None:
+        if self.playback_state._restoring:
+            return
+        self.listening_stats.on_track_changed(track)
         self.playback_state.on_track_changed(track)
         self._apply_now_playing_track(track)
 
@@ -867,6 +850,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._sync_now_playing()
 
     def _on_position_updated(self, position: float, duration: float) -> None:
+        if self.playback.state == PlaybackState.PLAYING and not self.playback_state._restoring:
+            self.listening_stats.update(position, duration)
         self.playback_state.update_position(position, duration)
         self.now_playing_bar.set_position(position, duration)
         self.now_playing_view.set_position(position, duration)
@@ -878,7 +863,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.track_list_view.set_current_track(track_id, playing)
         self.album_detail_view.set_current_track(track_id, playing)
         self.artist_detail_view.set_current_track(track_id, playing)
-        self.queue_view.set_current_index(self.queue_service.get_current_index(), playing)
+        self.queue_view.set_current_index(
+            self.queue_service.get_current_display_position(), playing
+        )
         self.playlists_view.set_current_track(track_id, playing)
 
     def _on_volume_changed(self, value: float) -> None:
@@ -898,37 +885,43 @@ class MainWindow(Adw.ApplicationWindow):
         self._save_playback_state_if_ready()
 
     def _on_shuffle_toggled(self, enabled: bool) -> None:
+        self.queue_service.set_shuffle(enabled)
         self.playback.set_shuffle(enabled)
         self.now_playing_bar.set_shuffle(enabled)
         self.now_playing_view.set_shuffle(enabled)
+        self.queue_view.mark_dirty()
+        self.queue_view.refresh_if_visible()
+        self._sync_now_playing()
+        self._save_playback_state_if_ready()
+
+    def _play_queue_index(self, track_index: int) -> None:
+        self.queue_service.select_index(track_index)
+        self.playback.play_index(track_index)
+        self._sync_now_playing()
         self._save_playback_state_if_ready()
 
     # ------------------------------------------------------------------
-    # Full screen now playing
+    # Immersive now playing (works in windowed and OS-fullscreen windows)
     # ------------------------------------------------------------------
     def _toggle_fullscreen(self) -> None:
-        self._set_fullscreen(not self._fullscreen_active)
+        self._set_immersive(not self._immersive_active)
 
     def _exit_fullscreen(self) -> None:
-        self._set_fullscreen(False)
+        self._set_immersive(False)
 
-    def _set_fullscreen(self, enabled: bool) -> None:
-        if enabled == self._fullscreen_active:
+    def _set_immersive(self, enabled: bool) -> None:
+        if enabled == self._immersive_active:
             return
-        self._fullscreen_active = enabled
-
+        self._immersive_active = enabled
         if enabled:
             self.root_box.set_visible(False)
             self.now_playing_view.set_visible(True)
-            self._sync_fullscreen_view()
-            self.fullscreen()
+            self._sync_immersive_view()
             self._start_view_size_poll()
             return
-
         self._stop_view_size_poll()
         self.now_playing_view.set_visible(False)
         self.root_box.set_visible(True)
-        self.unfullscreen()
 
     def _start_view_size_poll(self) -> None:
         if self._size_poll_source is None:
@@ -940,13 +933,14 @@ class MainWindow(Adw.ApplicationWindow):
             self._size_poll_source = None
 
     def _poll_view_size(self) -> bool:
-        if not self._fullscreen_active:
+        if not self._immersive_active:
             self._size_poll_source = None
             return GLib.SOURCE_REMOVE
         self.now_playing_view.set_compact_height(self.get_height() <= 630)
+        self.now_playing_view.set_width_density(self.get_width())
         return GLib.SOURCE_CONTINUE
 
-    def _sync_fullscreen_view(self) -> None:
+    def _sync_immersive_view(self) -> None:
         view = self.now_playing_view
         view.set_track(self.queue_service.get_current_track())
         view.set_state(self.playback.state)
@@ -956,22 +950,17 @@ class MainWindow(Adw.ApplicationWindow):
         view.set_shuffle(self.playback.shuffle)
         view.set_repeat_mode(self.playback.repeat)
         view.set_compact_height(self.get_height() <= 630)
+        view.set_width_density(self.get_width())
 
     def _refresh_view_density(self) -> bool:
         self.now_playing_view.set_compact_height(self.get_height() <= 630)
+        self.now_playing_view.set_width_density(self.get_width())
         return GLib.SOURCE_REMOVE
 
     def _on_fullscreened_changed(self, *_args: object) -> None:
-        # The window manager can leave full screen on its own (for example via
-        # another shortcut); keep the overlay and the shell in sync when it does.
-        if self._fullscreen_active and not self.is_fullscreen():
-            self._fullscreen_active = False
-            self._stop_view_size_poll()
-            self.now_playing_view.set_visible(False)
-            self.root_box.set_visible(True)
-            return
-        # Full screen changes the available height after the request returns.
-        if self._fullscreen_active:
+        # Window-manager fullscreen changes the available height after the
+        # request returns; immersive mode itself stays independent of it.
+        if self._immersive_active:
             GLib.timeout_add(120, self._refresh_view_density)
 
     def _active_track_view(self) -> TrackListView | CollectionDetailView | None:
@@ -1003,7 +992,7 @@ class MainWindow(Adw.ApplicationWindow):
         if keyval == Gdk.KEY_F11:
             self._toggle_fullscreen()
             return True
-        if keyval == Gdk.KEY_Escape and self._fullscreen_active:
+        if keyval == Gdk.KEY_Escape and self._immersive_active:
             self._exit_fullscreen()
             return True
         if keyval == Gdk.KEY_space and not in_text_input:
@@ -1055,11 +1044,13 @@ class MainWindow(Adw.ApplicationWindow):
             self._loading_source = None
             self._loading_phase = 0
         self._stop_view_size_poll()
+        self.listening_stats.flush()
         if self._playback_state_ready:
             self.playback_state.save_now()
         self.playback_state.stop()
 
     def _on_close_request(self, _win: Gtk.Window) -> bool:
+        self.listening_stats.flush()
         if self._playback_state_ready:
             self.playback_state.save_now()
         if self.config.get_str("close_behavior") == "background":

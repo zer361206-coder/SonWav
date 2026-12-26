@@ -129,6 +129,35 @@ class Database:
                     "UPDATE albums SET title_key = ?, album_artist_key = ? WHERE id = ?",
                     (title_key, album_artist_key, int(row["id"])),
                 )
+        # v0.1.4 groups by normalized Album Name only. Collapse legacy rows
+        # that share a title_key before the scanner reparses, so reassigning
+        # tracks never hits UNIQUE(title, artist_id).
+        groups = conn.execute(
+            """
+            SELECT title_key, COUNT(*) AS cnt FROM albums
+            WHERE title_key != '' GROUP BY title_key HAVING cnt > 1
+            """
+        ).fetchall()
+        for group in groups:
+            keep = conn.execute(
+                "SELECT MIN(id) FROM albums WHERE title_key = ?",
+                (group["title_key"],),
+            ).fetchone()[0]
+            dup_ids = [
+                int(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM albums WHERE title_key = ? AND id != ?",
+                    (group["title_key"], keep),
+                ).fetchall()
+            ]
+            placeholders = ",".join("?" for _ in dup_ids)
+            conn.execute(
+                f"UPDATE tracks SET album_id = ? WHERE album_id IN ({placeholders})",
+                [keep, *dup_ids],
+            )
+            conn.execute(
+                f"DELETE FROM albums WHERE id IN ({placeholders})", dup_ids
+            )
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_albums_group_key
@@ -299,11 +328,15 @@ class Database:
         album_artist_key = normalize_group_key(clean_artist)
         row = conn.execute(
             """
-            SELECT id, cover_path, year FROM albums
-            WHERE title_key = ? AND album_artist_key = ?
-            ORDER BY id LIMIT 1
+            SELECT al.id, al.title, al.cover_path, al.year,
+                   COALESCE(ar.name, '') AS artist_name
+            FROM albums al
+            LEFT JOIN artists ar ON ar.id = al.artist_id
+            WHERE al.title_key = ?
+            ORDER BY CASE WHEN COALESCE(ar.name, '') = ? THEN 0 ELSE 1 END, al.id
+            LIMIT 1
             """,
-            (title_key, album_artist_key),
+            (title_key, clean_artist),
         ).fetchone()
         if row:
             updates: list[str] = []
@@ -314,6 +347,20 @@ class Database:
             if year and not row["year"]:
                 updates.append("year = ?")
                 params.append(year)
+            if clean_artist and normalize_group_key(str(row["artist_name"])) != album_artist_key:
+                target_artist_id = self.get_or_create_artist(conn, clean_artist)
+                conflict = conn.execute(
+                    """
+                    SELECT 1 FROM albums
+                    WHERE title = ? AND artist_id = ? AND id != ? LIMIT 1
+                    """,
+                    (row["title"], target_artist_id, int(row["id"])),
+                ).fetchone()
+                if conflict is None:
+                    updates.append("artist_id = ?")
+                    updates.append("album_artist_key = ?")
+                    params.append(target_artist_id)
+                    params.append(album_artist_key)
             if updates:
                 params.append(int(row["id"]))
                 conn.execute(
